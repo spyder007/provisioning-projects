@@ -29,12 +29,12 @@ variable "http" {
 
 variable "iso_checksum" {
   type    = string
-  default = "c3514bf0056180d09376462a7a1b4f213c1d6e8ea67fae5c25099c6fd3d8274b"
+  default = "dec49008a71f6098d0bcfc822021f4d042d5f2db279e4d75bdd981304f1ca5d9"
 }
 
 variable "iso_file" {
   type    = string
-  default = "local:iso/ubuntu-24.04.3-live-server-amd64.iso"
+  default = "local:iso/ubuntu-26.04-live-server-amd64.iso"
 }
 
 variable "mac_address" {
@@ -110,7 +110,7 @@ variable "vm_id" {
 source "proxmox-iso" "ubuntu_vm" {
   boot_command        = [ "<esc><wait>", 
                           "c", 
-                          "linux /casper/vmlinuz quiet autoinstall net.ifnames=0 biosdevname=0 ip=dhcp ds=nocloud-net\\;s=http://${var.runner_ip_address}:{{ .HTTPPort }}/", "<enter><wait3s>",
+                          "linux /casper/vmlinuz quiet autoinstall ip=dhcp multipath=off ds=nocloud-net\\;s=http://${var.runner_ip_address}:{{ .HTTPPort }}/", "<enter><wait3s>",
                           "initrd /casper/initrd", "<enter><wait3s>","boot", "<enter>"]
   boot_wait           = "10s"
   disks {
