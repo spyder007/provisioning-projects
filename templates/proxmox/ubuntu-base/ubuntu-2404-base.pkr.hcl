@@ -122,6 +122,7 @@ source "proxmox-iso" "ubuntu_vm" {
   cloud_init               = true
   cloud_init_storage_pool  = "local-lvm"
   machine                  = "q35"
+  scsi_controller         = "virtio-scsi-single"
   http_directory           = "${var.http}"
   insecure_skip_tls_verify = true
 
