@@ -39,6 +39,20 @@ I have an API that wraps my Unifi Controller and allows me to randomly generate 
 
 The Unifi Module ([Unifi.psm1](./Unifi.psm1)) provides functionality for authenticating and making calls to this wrapper.  The Hyper-V Provisioning module functions provider for a `-useUnifi` parameter that can be set to `false` to ignore this module.
 
+### RKE2 / Proxmox Cluster Node Provisioning
+
+The RKE2 Proxmox Provisioning Module ([Rke2-ProxmoxProvisioning.psm1](./Rke2-ProxmoxProvisioning.psm1)) provisions RKE2 cluster nodes as Proxmox VMs (`Add-PxNodeToRke2Cluster` / `New-PxRke2ClusterNode`). See `get-help` on those functions for full parameter details.
+
+When more than one Proxmox host participates in provisioning (configured via the `RKE2_PROVISION_HOST_TEMPLATES` environment variable, a JSON map of node name to template VM ID, e.g. `{"pxhp":999,"pmxdell":998}`), new nodes are placed on whichever host has the most CPU/memory headroom (`Get-BalancedProxmoxNode` in [Proxmox-Wrapper.psm1](./Proxmox-Wrapper.psm1)).
+
+To pin a node to a specific Proxmox host instead of letting it be balanced automatically, pass `-targetNode`:
+
+```powershell
+Add-PxNodeToRke2Cluster -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent" -targetNode "pmxdell"
+```
+
+`targetNode` must be one of the hosts listed in `RKE2_PROVISION_HOST_TEMPLATES`; otherwise the call fails with guidance rather than silently falling back to balancing.
+
 ## Scripts
 
 All scripts are self documented.  To see the documentation, either examine the script or run `get-help` with the script name.

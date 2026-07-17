@@ -371,7 +371,7 @@ function Copy-PXUbuntuTemplateAndProvision {
         }  
     }
 
-    Remove-PxVmCloudInitDrive -vmId $newVm.vmid -pxNode $newVm.node
+    Invoke-PxVmHardwareCleanup -vmId $newVm.vmid -pxNode $newVm.node -vmName $newVm.name
 
     return @{
         success     = $success

@@ -654,7 +654,7 @@ Describe "Get-PxVmSettings" {
         It "Should return settings for medium VM" {
             $result = Get-PxVmSettings -vmSize "med"
             $result.cores | Should -Be 2
-            $result.memory | Should -Be 4096
+            $result.memory | Should -Be 8192
         }
 
         It "Should return settings for large VM" {
@@ -666,7 +666,7 @@ Describe "Get-PxVmSettings" {
         It "Should default to medium if not specified" {
             $result = Get-PxVmSettings
             $result.cores | Should -Be 2
-            $result.memory | Should -Be 4096
+            $result.memory | Should -Be 8192
         }
     }
 }

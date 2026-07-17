@@ -42,6 +42,10 @@ function Add-PxNodeToRke2Cluster {
     .PARAMETER rke2Channel
     RKE2 channel to use (stable, latest, testing, or specific minor like v1.28). Defaults to "stable". Ignored if rke2Version is specified.
 
+    .PARAMETER targetNode
+    Optional. Pin provisioning to a specific participating Proxmox node (e.g. "pxhp" or "pmxdell"),
+    bypassing capacity-based node balancing. The node must be a key in RKE2_PROVISION_HOST_TEMPLATES.
+
     .EXAMPLE
     PS> Add-NodeToRke2Cluster -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent"
 
@@ -50,6 +54,9 @@ function Add-PxNodeToRke2Cluster {
 
     .EXAMPLE
     PS> Add-NodeToRke2Cluster -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent" -rke2Version "v1.28.5+rke2r1"
+
+    .EXAMPLE
+    PS> Add-NodeToRke2Cluster -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent" -targetNode "pmxdell"
     #>
     param(
         $clusterName,
@@ -64,18 +71,19 @@ function Add-PxNodeToRke2Cluster {
         [string] $vmNotes = "",
         [int] $bwlimit = 20480,
         [string] $rke2Version = "",
-        [string] $rke2Channel = "stable"
+        [string] $rke2Channel = "stable",
+        [string] $targetNode = ""
     )
     Test-Imports $useUnifi
 
-    Import-Module powershell-yaml   
+    Import-Module powershell-yaml
     $rke2Settings = Get-PxRke2Settings
     if (-not (Test-Path "$($rke2Settings.clusterStorage)/$clusterName/node-token")) {
         Write-Error "Could not find server token."
-        return -1;    
+        return -1;
     }
-    
-    $nodeDetail = New-PxRke2ClusterNode -clusterName $clusterName -dnsDomain $dnsDomain -vmSize $vmSize -nodeType $nodeType -packerErrorAction $packerErrorAction -useUnifi $useUnifi -unifiNetwork $unifiNetwork -bwlimit $bwlimit -rke2Version $rke2Version -rke2Channel $rke2Channel
+
+    $nodeDetail = New-PxRke2ClusterNode -clusterName $clusterName -dnsDomain $dnsDomain -vmSize $vmSize -nodeType $nodeType -packerErrorAction $packerErrorAction -useUnifi $useUnifi -unifiNetwork $unifiNetwork -bwlimit $bwlimit -rke2Version $rke2Version -rke2Channel $rke2Channel -targetNode $targetNode
 
     
     if ($nodeDetail.success) {
@@ -154,6 +162,10 @@ function New-PxRke2ClusterNode {
     .PARAMETER rke2Channel
     RKE2 channel to use (stable, latest, testing, or specific minor like v1.28). Defaults to "stable". Ignored if rke2Version is specified.
 
+    .PARAMETER targetNode
+    Optional. Pin provisioning to a specific participating Proxmox node (e.g. "pxhp" or "pmxdell"),
+    bypassing capacity-based node balancing. Must be a key in RKE2_PROVISION_HOST_TEMPLATES.
+
     .EXAMPLE
     PS> New-Rke2ClusterNode -machineName "test-srv-001" -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent"
 
@@ -162,6 +174,9 @@ function New-PxRke2ClusterNode {
 
     .EXAMPLE
     PS> New-Rke2ClusterNode -machineName "test-srv-001" -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent" -rke2Version "v1.28.5+rke2r1"
+
+    .EXAMPLE
+    PS> New-Rke2ClusterNode -machineName "test-srv-001" -clusterName "test" -dnsDomain "domain.local" -vmSize "med" -nodeType "agent" -targetNode "pmxdell"
     #>
     param (
         $clusterName,
@@ -175,7 +190,8 @@ function New-PxRke2ClusterNode {
         [string] $unifiNetwork = "Lab",
         [int] $bwlimit = 20480,
         [string] $rke2Version = "",
-        [string] $rke2Channel = "stable"
+        [string] $rke2Channel = "stable",
+        [string] $targetNode = ""
     )
 
     Test-Imports $useUnifi
@@ -209,11 +225,27 @@ function New-PxRke2ClusterNode {
 
     $vmSettings = Get-PxVmSettings -vmSize $vmSize
 
-    # Select the best node based on weighted distribution
-    $selectedNode = $rkeSettings.clusterNode
-    if ($rkeSettings.nodeWeights.Count -gt 1) {
+    # Select the best host based on available capacity headroom.
+    # hostTemplates maps each participating Proxmox host to its own template VM ID
+    # (templates cannot be cloned across hosts on local storage, so each host has one).
+    $hostTemplates = $rkeSettings.hostTemplates
+    $participatingNodes = @($hostTemplates.Keys)
+
+    if (-not [string]::IsNullOrWhiteSpace($targetNode)) {
+        if ($participatingNodes -notcontains $targetNode) {
+            Write-Error "Requested targetNode '$targetNode' is not a participating node. Set RKE2_PROVISION_HOST_TEMPLATES to include a template for it (e.g. '{\"pxhp\":999,\"pmxdell\":998}')."
+            if ($useUnifi -and $null -ne $macAddress) {
+                Remove-UnifiClient -macAddress $macAddress.MacAddress
+            }
+            return;
+        }
+        $selectedNode = $targetNode
+        Write-Host "Using requested node: $selectedNode"
+    }
+    elseif ($participatingNodes.Count -gt 1) {
         Write-Host "Selecting balanced Proxmox node for $machineName..."
-        $balancedNode = Get-BalancedProxmoxNode -NodeWeights $rkeSettings.nodeWeights
+        $selectedNode = $participatingNodes[0]
+        $balancedNode = Get-BalancedProxmoxNode -ParticipatingNodes $participatingNodes
         if ($null -ne $balancedNode) {
             $selectedNode = $balancedNode
         }
@@ -222,7 +254,26 @@ function New-PxRke2ClusterNode {
         }
     }
     else {
+        $selectedNode = $participatingNodes[0]
         Write-Host "Using configured node: $selectedNode (single node configuration)"
+    }
+
+    # Resolve the template VM ID for the selected host and confirm it exists there.
+    $selectedTemplateId = $hostTemplates[$selectedNode]
+    if ([string]::IsNullOrWhiteSpace("$selectedTemplateId") -or [int]"$selectedTemplateId" -le 0) {
+        Write-Error "No template VM ID configured for host '$selectedNode'. Set RKE2_PROVISION_HOST_TEMPLATES with a template for every participating host (e.g. '{\"pxhp\":999,\"pmxdell\":998}')."
+        if ($useUnifi -and $null -ne $macAddress) {
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
+        }
+        return;
+    }
+
+    if (-not (Test-PxVmTemplateOnNode -PxNode $selectedNode -TemplateVmId ([int]$selectedTemplateId))) {
+        Write-Error "Template VM $selectedTemplateId was not found on host '$selectedNode'. Each participating host must have its own template; templates cannot be cloned across hosts on local storage."
+        if ($useUnifi -and $null -ne $macAddress) {
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
+        }
+        return;
     }
 
     # Select the best storage pool on the selected node
@@ -236,7 +287,7 @@ function New-PxRke2ClusterNode {
         $selectedStorage = $rkeSettings.clusterNodeStorage
     }
 
-    $success = Copy-PxVmTemplate -pxNode $selectedNode -vmId $rkeSettings.baseVmId -name $machineName -vmDescription "RKE2 Node for $clusterName" -newIdMin $clusterInfo.MinVmId -newIdMax $clusterInfo.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -vmStorage $selectedStorage -bwlimit $bwlimit
+    $success = Copy-PxVmTemplate -pxNode $selectedNode -vmId ([int]$selectedTemplateId) -name $machineName -vmDescription "RKE2 Node for $clusterName" -newIdMin $clusterInfo.MinVmId -newIdMax $clusterInfo.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -vmStorage $selectedStorage -bwlimit $bwlimit
 
     if (-not $success) {
         Write-Error "Could not copy VM Template for $machineName"
@@ -244,6 +295,15 @@ function New-PxRke2ClusterNode {
             if ($null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
+        }
+        return;
+    }
+
+    $newVm = Get-PxVmByName $machineName
+    if ($null -eq $newVm) {
+        Write-Error "Could not locate VM $machineName after clone."
+        if ($useUnifi -and $null -ne $macAddress) {
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
         }
         return;
     }
@@ -304,9 +364,15 @@ function New-PxRke2ClusterNode {
         $extraVarFileArgument = "-var-file `"$packerVariables`""
     }
 
-    #Read-Host "Press Enter to continue with Packer Build"
-    Write-Host "Waiting 5 minutes before starting Packer Build to ensure VM is fully ready (especially after long clone operations with bwlimit throttling)..."
-    Start-Sleep -Seconds (60 * 5)
+    $qemuAgentReady = Wait-QemuAgent -vmId $newVm.vmid -pxNode $newVm.node
+    if (-not $qemuAgentReady) {
+        Write-Error "QEMU agent did not become ready on $machineName. Aborting build."
+        Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
+        if ($useUnifi -and $null -ne $macAddress) {
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
+        }
+        return;
+    }
 
     Write-Host "=== Starting Packer Build ===" -ForegroundColor Cyan
     Invoke-Expression "packer init `"$packerTemplate`"" | Out-Host
@@ -349,6 +415,8 @@ function New-PxRke2ClusterNode {
     }
 
     if ($success) {
+        Invoke-PxVmHardwareCleanup -vmId $newVm.vmid -pxNode $newVm.node -vmName $machineName
+
         return @{
             success     = $true
             machineName = "$machineName"
@@ -357,6 +425,7 @@ function New-PxRke2ClusterNode {
         }
     }
     else {
+        Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
         if ($useUnifi) {
             if ($null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
@@ -1147,7 +1216,7 @@ function Get-PxVmSettings {
     )
 
     $cores = 2
-    $memory = 4096
+    $memory = 8192
 
     if ($vmSize -eq "small") {
         $cores = 2
@@ -1242,7 +1311,7 @@ Function Set-PxRke2Settings {
         $clusterStorage,
         $secretsVariableFile,
         $baseVmcxPath,
-        $baseVmId,
+        $hostTemplates,
         $baseVmUsername,
         $baseVmPassword,
         $minVmId,
@@ -1276,9 +1345,11 @@ Function Set-PxRke2Settings {
         [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_NODE_PREFIX', "$nodePrefix", [System.EnvironmentVariableTarget]::User)
     }
 
-    if ($null -ne $baseVmId) {
-        $env:RKE2_PROVISION_BASE_VM_PX_ID = "$baseVmId"
-        [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_BASE_VM_PX_ID', "$baseVmId", [System.EnvironmentVariableTarget]::User)
+    if ($null -ne $hostTemplates) {
+        # Accept either a hashtable or a JSON string; persist as JSON.
+        $hostTemplatesJson = if ($hostTemplates -is [string]) { $hostTemplates } else { $hostTemplates | ConvertTo-Json -Compress }
+        $env:RKE2_PROVISION_HOST_TEMPLATES = "$hostTemplatesJson"
+        [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_HOST_TEMPLATES', "$hostTemplatesJson", [System.EnvironmentVariableTarget]::User)
     }
 
     if ($null -ne $baseVmUsername) {
@@ -1340,14 +1411,6 @@ function Get-PxRke2SettingsFromEnvironment {
         $secretsVariableFile = Resolve-Path "./rke2-servers/secrets.pkrvars.hcl"
     }
 
-    $baseVmId = $env:RKE2_PROVISION_BASE_VM_PX_ID
-    if ([string]::IsNullOrWhiteSpace($baseVmId)) {
-        $baseVmId = [System.Environment]::GetEnvironmentVariable('RKE2_PROVISION_BASE_VM_PX_ID', [System.EnvironmentVariableTarget]::User)
-    }
-    if ([string]::IsNullOrWhiteSpace($baseVmId)) {
-        $baseVmId = "0"
-    }
-
     $baseVmUserName = $env:RKE2_PROVISION_BASE_VM_USERNAME
     if ([string]::IsNullOrWhiteSpace($baseVmUserName)) {
         $baseVmUserName = [System.Environment]::GetEnvironmentVariable('RKE2_PROVISION_BASE_VM_USERNAME', [System.EnvironmentVariableTarget]::User)
@@ -1390,41 +1453,45 @@ function Get-PxRke2SettingsFromEnvironment {
         $clusterNodeStorage = "vmthin"
     }
 
-    # Parse node weights from JSON environment variable
-    # Example: {"pxhp": 90, "pmxdell": 10}
-    $nodeWeightsJson = $env:RKE2_PROVISION_NODE_WEIGHTS
-    if ([string]::IsNullOrWhiteSpace($nodeWeightsJson)) {
-        $nodeWeightsJson = [System.Environment]::GetEnvironmentVariable('RKE2_PROVISION_NODE_WEIGHTS', [System.EnvironmentVariableTarget]::User)
+    # Parse per-host templates from JSON environment variable.
+    # Maps each participating Proxmox host to its own template VM ID. The keys define which
+    # hosts participate in capacity-based balancing; the values are the template to clone on
+    # that host (templates cannot be cloned across hosts on local storage, and VM IDs are
+    # unique cluster-wide, so each host needs its own template VM ID).
+    # Example: {"pxhp": 999, "pmxdell": 998}
+    $hostTemplatesJson = $env:RKE2_PROVISION_HOST_TEMPLATES
+    if ([string]::IsNullOrWhiteSpace($hostTemplatesJson)) {
+        $hostTemplatesJson = [System.Environment]::GetEnvironmentVariable('RKE2_PROVISION_HOST_TEMPLATES', [System.EnvironmentVariableTarget]::User)
     }
 
-    $nodeWeights = $null
-    if (-not [string]::IsNullOrWhiteSpace($nodeWeightsJson)) {
+    $hostTemplates = $null
+    if (-not [string]::IsNullOrWhiteSpace($hostTemplatesJson)) {
         try {
-            $nodeWeights = $nodeWeightsJson | ConvertFrom-Json -AsHashtable
+            $hostTemplates = $hostTemplatesJson | ConvertFrom-Json -AsHashtable
         }
         catch {
-            Write-Warning "Failed to parse RKE2_PROVISION_NODE_WEIGHTS: $_. Using default single node."
-            $nodeWeights = $null
+            Write-Warning "Failed to parse RKE2_PROVISION_HOST_TEMPLATES: $_. Falling back to single configured host."
+            $hostTemplates = $null
         }
     }
 
-    # If no weights specified, default to 100% on the configured cluster node
-    if ($null -eq $nodeWeights) {
-        $nodeWeights = @{ "$clusterNode" = 100 }
+    # If no host-template map specified, default to a single host with no template configured.
+    # New-PxRke2ClusterNode will hard-fail with guidance if the template ID is missing.
+    if ($null -eq $hostTemplates -or $hostTemplates.Count -eq 0) {
+        $hostTemplates = @{ "$clusterNode" = 0 }
     }
 
     return @{
         nodePrefix          = "$nodePrefix"
         clusterStorage      = "$clusterStorage"
         secretsVariableFile = "$secretsVariableFile"
-        baseVmId            = "$baseVmId"
         baseVmUsername      = "$baseVmUsername"
         baseVmPassword      = "$baseVmPassword"
         minVmId             = "$minVmId"
         maxVmId             = "$maxVmId"
         clusterNode         = "$clusterNode"
         clusterNodeStorage  = "$clusterNodeStorage"
-        nodeWeights         = $nodeWeights
+        hostTemplates       = $hostTemplates
     }
 }
 
@@ -1985,8 +2052,8 @@ function Test-ClusterReadyForCycling {
         $rke2Settings = Get-PxRke2Settings
         $ticket = Invoke-ProxmoxLogin
 
-        # Get all nodes from node weights configuration
-        $nodesToCheck = $rke2Settings.nodeWeights.Keys
+        # Get all participating hosts from the host-template configuration
+        $nodesToCheck = $rke2Settings.hostTemplates.Keys
         Write-Host "   Checking $($nodesToCheck.Count) Proxmox node(s): $($nodesToCheck -join ', ')"
 
         $clusterWideAllStorageLowOnSpace = $true

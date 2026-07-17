@@ -417,7 +417,16 @@ Function Remove-PxVmById {
     }
 }
 
-Function Remove-PxVmCloudInitDrive {
+Function Remove-PxVmAttachedMedia {
+    <#
+    .SYNOPSIS
+    Detach all CD-ROM-style media (cloud-init drive, install ISO, empty CDROM) from a VM.
+
+    .DESCRIPTION
+    Iterates ide0-3 / sata0-5 slots and removes every entry with `media=cdrom`.
+    Proxmox queues hardware changes until the QEMU process restarts, so callers
+    must stop and start the VM (not just reboot) for the detachment to take effect.
+    #>
     param(
         [Parameter(Mandatory = $true)]
         [string]$vmId,
@@ -427,7 +436,7 @@ Function Remove-PxVmCloudInitDrive {
 
     $ticket = Invoke-ProxmoxLogin
 
-    Write-Host "Looking for cloud-init drive on VM $vmId on node $pxNode..."
+    Write-Host "Looking for attached CD-ROM media on VM $vmId on node $pxNode..."
     $response = Get-PveNodesQemuConfig -PveTicket $ticket -Node $pxNode -VmId $vmId
 
     if (-not $response.IsSuccessStatusCode) {
@@ -437,30 +446,115 @@ Function Remove-PxVmCloudInitDrive {
 
     $config = $response.Response.data
 
-    $cloudInitDevice = $null
-    foreach ($slot in @("ide0", "ide1", "ide2", "ide3", "sata0", "sata1", "scsi0", "scsi1")) {
-        if ($config.$slot -and $config.$slot -match "cloudinit") {
-            $cloudInitDevice = $slot
-            break
+    $mediaSlots = @()
+    foreach ($slot in @("ide0", "ide1", "ide2", "ide3", "sata0", "sata1", "sata2", "sata3", "sata4", "sata5")) {
+        if ($config.$slot -and $config.$slot -match "media=cdrom") {
+            Write-Host "  Found CD-ROM media at $slot : $($config.$slot)"
+            $mediaSlots += $slot
         }
     }
 
-    if ($null -eq $cloudInitDevice) {
-        Write-Host "No cloud-init drive found on VM $vmId"
+    if ($mediaSlots.Count -eq 0) {
+        Write-Host "No CD-ROM media found on VM $vmId"
         return $true
     }
 
-    Write-Host "Removing cloud-init drive ($cloudInitDevice) from VM $vmId..."
-    $deleteResponse = Set-PveNodesQemuConfig -PveTicket $ticket -Node $pxNode -VmId $vmId -Delete $cloudInitDevice
+    $deleteList = $mediaSlots -join ","
+    Write-Host "Detaching CD-ROM media ($deleteList) from VM $vmId..."
+    $deleteResponse = Set-PveNodesQemuConfig -PveTicket $ticket -Node $pxNode -VmId $vmId -Delete $deleteList
 
     if ($deleteResponse.IsSuccessStatusCode) {
-        Write-Host "Cloud-init drive removed successfully from VM $vmId"
+        Write-Host "CD-ROM media detached successfully from VM $vmId (effective after stop/start)"
         return $true
     }
     else {
-        Write-Error "Failed to remove cloud-init drive from VM ${vmId}: $($deleteResponse | ConvertTo-Json -Depth 5)"
+        Write-Error "Failed to detach CD-ROM media from VM ${vmId}: $($deleteResponse | ConvertTo-Json -Depth 5)"
         return $false
     }
+}
+
+Set-Alias -Name Remove-PxVmCloudInitDrive -Value Remove-PxVmAttachedMedia
+
+Function Stop-PxVmGracefully {
+    <#
+    .SYNOPSIS
+    Issue a graceful (ACPI/guest-agent) shutdown to a VM and wait for it to stop.
+
+    .DESCRIPTION
+    Required after detaching virtual hardware: Proxmox only commits pending hardware
+    changes when the QEMU process exits and is relaunched. A guest-level `reboot`
+    keeps the same QEMU process running and does not commit pending changes.
+
+    Falls back to a force stop if the graceful shutdown call fails outright. The
+    Proxmox API itself will force-stop after the timeout if the guest does not
+    respond, when -Forcestop is set.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$vmId,
+        [Parameter(Mandatory = $true)]
+        [string]$pxNode,
+        [int]$timeoutSeconds = 180
+    )
+
+    $ticket = Invoke-ProxmoxLogin
+
+    Write-Host "Shutting down VM $vmId on $pxNode gracefully (timeout: ${timeoutSeconds}s)..."
+    $shutdownResponse = New-PveNodesQemuStatusShutdown -PveTicket $ticket -Node $pxNode -VmId $vmId -Timeout $timeoutSeconds -Forcestop $true
+
+    if (-not $shutdownResponse.IsSuccessStatusCode) {
+        Write-Warning "Graceful shutdown call failed for VM $vmId; attempting force stop..."
+        $shutdownResponse = Stop-PveVm -PveTicket $ticket -VmIdOrName $vmId
+        if (-not $shutdownResponse.IsSuccessStatusCode) {
+            Write-Error "Failed to stop VM ${vmId}: $($shutdownResponse | ConvertTo-Json -Depth 5)"
+            return $false
+        }
+    }
+
+    $taskWait = Start-SleepOnPveTask -upid $shutdownResponse.Response.data -pxNode $pxNode -message "Waiting for VM $vmId to stop..." -interval 10
+    if (-not $taskWait) {
+        Write-Error "VM $vmId did not stop within the expected window."
+        return $false
+    }
+
+    return $true
+}
+
+Function Invoke-PxVmHardwareCleanup {
+    <#
+    .SYNOPSIS
+    Stop a VM, detach build-time media (cloud-init drive + install ISO), and start it back up.
+
+    .DESCRIPTION
+    The full post-build hardware cleanup sequence. Proxmox stages hardware removals
+    as pending until the QEMU process exits, so a stop/start cycle is required for
+    the changes to take effect. Returns $true on success.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$vmId,
+        [Parameter(Mandatory = $true)]
+        [string]$pxNode,
+        [string]$vmName = $null,
+        [int]$shutdownTimeoutSeconds = 180
+    )
+
+    if (-not (Stop-PxVmGracefully -vmId $vmId -pxNode $pxNode -timeoutSeconds $shutdownTimeoutSeconds)) {
+        Write-Error "Skipping hardware cleanup: VM $vmId did not stop."
+        return $false
+    }
+
+    $mediaRemoved = Remove-PxVmAttachedMedia -vmId $vmId -pxNode $pxNode
+
+    Write-Host "Starting VM $vmId back up..."
+    $ticket = Invoke-ProxmoxLogin
+    $startResponse = New-PveNodesQemuStatusStart -PveTicket $ticket -Node $pxNode -VmId $vmId
+    if (-not $startResponse.IsSuccessStatusCode) {
+        Write-Error "Failed to start VM ${vmId} after hardware cleanup: $($startResponse | ConvertTo-Json -Depth 5)"
+        return $false
+    }
+
+    return $mediaRemoved
 }
 
 Function Start-SleepOnPveTask {
@@ -828,15 +922,20 @@ Function Get-BalancedStoragePool {
 Function Get-BalancedProxmoxNode {
     <#
     .SYNOPSIS
-    Select the most balanced Proxmox node for VM provisioning using weighted distribution
+    Select the Proxmox node with the most capacity headroom for VM provisioning
 
     .DESCRIPTION
-    Analyzes VM distribution across Proxmox cluster nodes and returns the node that is most
-    under its target weight. Supports weighted distribution (e.g., 90% on node1, 10% on node2).
+    Analyzes resource allocation across the participating Proxmox cluster nodes and returns the
+    node with the lowest utilization relative to its own physical capacity (maxcpu / maxmem).
+    Because selection is based on each host's real capacity rather than a hand-tuned weight,
+    larger hosts naturally absorb proportionally more VMs, and unequally sized VMs are handled
+    correctly (allocation is summed per VM).
 
-    .PARAMETER NodeWeights
-    Hash table of node names to weight percentages (must sum to 100).
-    Example: @{ "pxhp" = 90; "pmxdell" = 10 }
+    Utilization score = 0.5 * (allocated vCPU / host maxcpu) + 0.5 * (allocated RAM / host maxmem).
+    The node with the lowest score (most headroom) is selected.
+
+    .PARAMETER ParticipatingNodes
+    Array of Proxmox node names eligible for selection (e.g. the keys of the host-template map).
 
     .PARAMETER ExcludeNodes
     Array of node names to exclude from selection (e.g., nodes under maintenance)
@@ -847,31 +946,20 @@ Function Get-BalancedProxmoxNode {
     (after cycling) is balanced rather than just the current state.
 
     .EXAMPLE
-    PS> Get-BalancedProxmoxNode -NodeWeights @{ "pxhp" = 90; "pmxdell" = 10 }
-    Returns "pmxdell" if it has fewer than 10% of total VMs
+    PS> Get-BalancedProxmoxNode -ParticipatingNodes @("pxhp", "pmxdell")
+    Returns the host with the most CPU + memory headroom
 
     .EXAMPLE
-    PS> Get-BalancedProxmoxNode -NodeWeights @{ "pxhp" = 70; "pmxdell" = 20; "pxnode3" = 10 }
-    Selects the node most under its target weight across three nodes
-
-    .EXAMPLE
-    PS> Get-BalancedProxmoxNode -NodeWeights @{ "pxhp" = 90; "pmxdell" = 10 } -PendingRemovalVMs @("prod-agt-001", "prod-agt-002")
+    PS> Get-BalancedProxmoxNode -ParticipatingNodes @("pxhp", "pmxdell") -PendingRemovalVMs @("prod-agt-001", "prod-agt-002")
     #>
     param(
         [Parameter(Mandatory = $true)]
-        [hashtable]$NodeWeights,
+        [string[]]$ParticipatingNodes,
 
         [string[]]$ExcludeNodes = @(),
 
         [string[]]$PendingRemovalVMs = @()
     )
-
-    # Validate weights sum to 100
-    $totalWeight = ($NodeWeights.Values | Measure-Object -Sum).Sum
-    if ($totalWeight -ne 100) {
-        Write-Error "Node weights must sum to 100. Current sum: $totalWeight"
-        return $null
-    }
 
     $ticket = Invoke-ProxmoxLogin
 
@@ -887,19 +975,19 @@ Function Get-BalancedProxmoxNode {
         }
 
         $availableNodes = $clusterNodes.Response.data | Where-Object {
-            $NodeWeights.ContainsKey($_.node) -and
+            $ParticipatingNodes -contains $_.node -and
             $ExcludeNodes -notcontains $_.node -and
             $_.status -eq 'online'
         }
 
         if ($availableNodes.Count -eq 0) {
-            Write-Error "No available nodes found matching the weight configuration"
+            Write-Error "No available nodes found matching the participating node list"
             return $null
         }
 
         Write-Host "Found $($availableNodes.Count) online node(s) in cluster:"
         foreach ($node in $availableNodes) {
-            Write-Host "  - $($node.node) (weight: $($NodeWeights[$node.node])%)"
+            Write-Host "  - $($node.node) (capacity: $($node.maxcpu) cores, $([Math]::Round($node.maxmem / 1GB, 0)) GB)"
         }
     }
     catch {
@@ -907,27 +995,23 @@ Function Get-BalancedProxmoxNode {
         return $null
     }
 
-    # Analyze resource allocation per node (VMs, CPU cores, memory)
+    # Analyze allocated resources per node (sum of each VM's configured CPU / memory),
+    # alongside each host's physical capacity (maxcpu / maxmem) for utilization scoring.
     $nodeResources = @{}
     $vmToNodeMap = @{}  # Track which node each VM is on
     $vmResourceMap = @{}  # Track CPU and memory for each VM
-    $totalVMs = 0
-    $totalCPU = 0
-    $totalMemory = 0
 
     foreach ($node in $availableNodes) {
         $nodeName = $node.node
+        $maxMemMB = [Math]::Round($node.maxmem / 1MB, 0)
 
         try {
             $vms = Get-PveNodesQemu -PveTicket $ticket -Node $nodeName
 
-            $vmCount = 0
             $cpuCores = 0
             $memoryMB = 0
 
             if ($vms.IsSuccessStatusCode) {
-                $vmCount = $vms.Response.data.Count
-
                 # Sum up CPU and memory allocations for all VMs
                 foreach ($vm in $vms.Response.data) {
                     $cpuCores += $vm.cpus
@@ -951,23 +1035,19 @@ Function Get-BalancedProxmoxNode {
             }
 
             $nodeResources[$nodeName] = @{
-                VMCount   = $vmCount
-                CPUCores  = $cpuCores
-                MemoryMB  = [Math]::Round($memoryMB, 0)
-                MemoryGB  = [Math]::Round($memoryMB / 1024, 1)
+                CPUCores = $cpuCores
+                MemoryMB = [Math]::Round($memoryMB, 0)
+                MaxCPU   = $node.maxcpu
+                MaxMemMB = $maxMemMB
             }
-
-            $totalVMs += $vmCount
-            $totalCPU += $cpuCores
-            $totalMemory += $memoryMB
         }
         catch {
             Write-Warning "Error querying resources on node ${nodeName}: $_"
             $nodeResources[$nodeName] = @{
-                VMCount   = 0
-                CPUCores  = 0
-                MemoryMB  = 0
-                MemoryGB  = 0
+                CPUCores = 0
+                MemoryMB = 0
+                MaxCPU   = $node.maxcpu
+                MaxMemMB = $maxMemMB
             }
         }
     }
@@ -980,14 +1060,8 @@ Function Get-BalancedProxmoxNode {
                 $nodeName = $vmToNodeMap[$vmIdentifier]
                 $vmResources = $vmResourceMap[$vmIdentifier]
 
-                $nodeResources[$nodeName].VMCount--
                 $nodeResources[$nodeName].CPUCores -= $vmResources.CPUCores
                 $nodeResources[$nodeName].MemoryMB -= $vmResources.MemoryMB
-                $nodeResources[$nodeName].MemoryGB = [Math]::Round($nodeResources[$nodeName].MemoryMB / 1024, 1)
-
-                $totalVMs--
-                $totalCPU -= $vmResources.CPUCores
-                $totalMemory -= $vmResources.MemoryMB
 
                 Write-Verbose "  Adjusted: $vmIdentifier will be removed from $nodeName ($($vmResources.CPUCores) cores, $([Math]::Round($vmResources.MemoryMB / 1024, 1)) GB)"
             }
@@ -998,54 +1072,87 @@ Function Get-BalancedProxmoxNode {
         Write-Host "Calculating balance based on post-cycling state..."
     }
 
-    Write-Host "`nCluster Resource Distribution $(if ($PendingRemovalVMs.Count -gt 0) { '(after pending removals)' } else { '(current state)' }):"
-    Write-Host "  Total VMs: $totalVMs"
-    Write-Host "  Total CPU Cores: $totalCPU"
-    Write-Host "  Total Memory: $([Math]::Round($totalMemory / 1024, 1)) GB"
+    Write-Host "`nCluster Utilization $(if ($PendingRemovalVMs.Count -gt 0) { '(after pending removals)' } else { '(current state)' }):"
 
-    # Calculate deviation from target for each node
-    # We'll use a weighted score considering VMs (40%), CPU (30%), and Memory (30%)
-    $deviations = @{}
+    # Score each node by utilization relative to its own physical capacity.
+    # Score = 50% CPU utilization + 50% memory utilization; lowest score = most headroom.
+    $scores = @{}
 
     foreach ($node in $availableNodes) {
         $nodeName = $node.node
-        $targetWeight = $NodeWeights[$nodeName]
         $resources = $nodeResources[$nodeName]
 
-        # Calculate current percentages for each resource type
-        $vmPercent = if ($totalVMs -gt 0) {
-            ($resources.VMCount / $totalVMs) * 100
-        } else { 0 }
+        $cpuUtil = if ($resources.MaxCPU -gt 0) {
+            ($resources.CPUCores / $resources.MaxCPU) * 100
+        } else { 100 }
 
-        $cpuPercent = if ($totalCPU -gt 0) {
-            ($resources.CPUCores / $totalCPU) * 100
-        } else { 0 }
+        $memUtil = if ($resources.MaxMemMB -gt 0) {
+            ($resources.MemoryMB / $resources.MaxMemMB) * 100
+        } else { 100 }
 
-        $memPercent = if ($totalMemory -gt 0) {
-            ($resources.MemoryMB / $totalMemory) * 100
-        } else { 0 }
-
-        # Calculate weighted resource percentage: 40% VMs, 30% CPU, 30% Memory
-        $weightedPercent = ($vmPercent * 0.4) + ($cpuPercent * 0.3) + ($memPercent * 0.3)
-
-        # Calculate how far under target this node is
-        # Negative deviation = under target (good candidate)
-        # Positive deviation = over target (avoid)
-        $deviation = $weightedPercent - $targetWeight
-        $deviations[$nodeName] = $deviation
+        # Equal CPU / memory weighting
+        $score = ($cpuUtil * 0.5) + ($memUtil * 0.5)
+        $scores[$nodeName] = $score
 
         Write-Host "`n  ${nodeName}:"
-        Write-Host "    VMs: $($resources.VMCount) ($([Math]::Round($vmPercent, 1))%)"
-        Write-Host "    CPU Cores: $($resources.CPUCores) ($([Math]::Round($cpuPercent, 1))%)"
-        Write-Host "    Memory: $($resources.MemoryGB) GB ($([Math]::Round($memPercent, 1))%)"
-        Write-Host "    Weighted %: $([Math]::Round($weightedPercent, 1))% (target: ${targetWeight}%)"
-        Write-Host "    Deviation: $([Math]::Round($deviation, 1))% $(if ($deviation -lt 0) { "(under target)" } elseif ($deviation -gt 0) { "(over target)" } else { "(at target)" })"
+        Write-Host "    CPU: $($resources.CPUCores) / $($resources.MaxCPU) cores ($([Math]::Round($cpuUtil, 1))%)"
+        Write-Host "    Memory: $([Math]::Round($resources.MemoryMB / 1024, 1)) / $([Math]::Round($resources.MaxMemMB / 1024, 1)) GB ($([Math]::Round($memUtil, 1))%)"
+        Write-Host "    Utilization score: $([Math]::Round($score, 1))%"
     }
 
-    # Select node with most negative deviation (most under target)
-    $selectedNode = ($deviations.GetEnumerator() | Sort-Object Value | Select-Object -First 1).Name
+    # Select node with the lowest utilization (most capacity headroom)
+    $selectedNode = ($scores.GetEnumerator() | Sort-Object Value | Select-Object -First 1).Name
 
-    Write-Host "`nSelected node: $selectedNode (most under target weight)"
+    Write-Host "`nSelected node: $selectedNode (most capacity headroom)"
 
     return $selectedNode
+}
+
+Function Test-PxVmTemplateOnNode {
+    <#
+    .SYNOPSIS
+    Verify that a VM template with the given ID exists on the specified Proxmox node.
+
+    .DESCRIPTION
+    Proxmox cannot clone a template across hosts on local storage, so each participating host
+    must hold its own template (with a cluster-unique VM ID). This checks that the expected
+    template VM ID is present on the target node and is flagged as a template.
+
+    .PARAMETER PxNode
+    The Proxmox node to check.
+
+    .PARAMETER TemplateVmId
+    The VM ID of the template expected to exist on that node.
+
+    .EXAMPLE
+    PS> Test-PxVmTemplateOnNode -PxNode "pmxdell" -TemplateVmId 998
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PxNode,
+
+        [Parameter(Mandatory = $true)]
+        [int]$TemplateVmId
+    )
+
+    $ticket = Invoke-ProxmoxLogin
+    $vms = Get-PveNodesQemu -PveTicket $ticket -Node $PxNode
+
+    if (-not $vms.IsSuccessStatusCode) {
+        Write-Warning "Could not query VMs on node $PxNode to validate template $TemplateVmId"
+        return $false
+    }
+
+    $match = $vms.Response.data | Where-Object { [int]$_.vmid -eq $TemplateVmId }
+    if ($null -eq $match) {
+        return $false
+    }
+
+    # 'template' is 1 for templates; tolerate it being absent on some PVE versions
+    if ($null -ne $match.template -and $match.template -ne 1) {
+        Write-Warning "VM $TemplateVmId on $PxNode exists but is not marked as a template"
+        return $false
+    }
+
+    return $true
 }
