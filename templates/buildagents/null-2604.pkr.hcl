@@ -1,26 +1,21 @@
-
 packer {
-  required_plugins {
-    hyperv = {
-      version = ">= 1.1.3"
-      source  = "github.com/hashicorp/hyperv"
-    }
-  }
+  required_plugins {}
 }
 
-variable "build_temp" {
+
+variable "ssh_host" {
   type    = string
-  default = "c:\\buildtemp"
+  default = "localhost"
 }
 
-variable "cpus" {
+variable "ssh_username" {
   type    = string
-  default = "2"
+  default = "ubuntu"
 }
 
-variable "disk_size" {
+variable "ssh_password" {
   type    = string
-  default = "21440"
+  default = "ubuntu"
 }
 
 variable "files_dirs" {
@@ -33,10 +28,6 @@ variable "helper_script_folder" {
   default = "/imagegeneration/helpers"
 }
 
-variable "http" {
-  type    = string
-  default = "http"
-}
 
 variable "image_folder" {
   type    = string
@@ -45,12 +36,7 @@ variable "image_folder" {
 
 variable "image_os" {
   type    = string
-  default = "ubuntu22"
-}
-
-variable "image_repository_path" {
-  type    = string
-  default = "${env("IMAGEREPOSITORYPATH")}"
+  default = "ubuntu26"
 }
 
 variable "image_version" {
@@ -66,26 +52,6 @@ variable "imagedata_file" {
 variable "installer_script_folder" {
   type    = string
   default = "/imagegeneration/installers"
-}
-
-variable "iso_checksum" {
-  type    = string
-  default = "d6dab0c3a657988501b4bd76f1297c053df710e06e0c3aece60dead24f270b4d"
-}
-
-variable "iso_url" {
-  type    = string
-  default = "https://releases.ubuntu.com/24.04.2/ubuntu-24.04.2-live-server-amd64.iso"
-}
-
-variable "mac_address" {
-  type    = string
-  default = "000000000000"
-}
-
-variable "memory" {
-  type    = string
-  default = "2048"
 }
 
 variable "ms_agent_org_url" {
@@ -113,16 +79,6 @@ variable "ms_agent_filename" {
   default = "vsts-agent-linux-x64-3.234.0.tar.gz"
 }
 
-variable "output_dir" {
-  type    = string
-  default = "d:\\packertest\\"
-}
-
-variable "password" {
-  type    = string
-  default = "ubuntu"
-}
-
 variable "provisioning_scripts" {
   type    = list(string)
   default = ["./templates/buildagents/scripts/buildagent-prov.sh"]
@@ -131,21 +87,6 @@ variable "provisioning_scripts" {
 variable "run_validation_diskspace" {
   type    = string
   default = "false"
-}
-
-variable "switch" {
-  type    = string
-  default = "vSwitch"
-}
-
-variable "username" {
-  type    = string
-  default = "ubuntu"
-}
-
-variable "vm_name" {
-  type    = string
-  default = "ubuntu-xenial"
 }
 
 variable "dockerhub_login" {
@@ -158,32 +99,32 @@ variable "dockerhub_password" {
   default = ""
 }
 
-source "hyperv-iso" "ubuntu_vm" {
-  boot_command        = ["<esc><wait>", "c", "linux /casper/vmlinuz quiet autoinstall net.ifnames=0 biosdevname=0 ip=dhcp ipv6.disable=1 ds=nocloud-net\\;s=http://{{ .HTTPIP }}:{{ .HTTPPort }}/ <enter>", "initrd /casper/initrd <enter>", "boot <enter>"]
-  boot_wait           = "10s"
-  cpus                = "${var.cpus}"
-  disk_size           = "${var.disk_size}"
-  enable_mac_spoofing = true
-  enable_secure_boot  = false
-  generation          = 2
-  http_directory      = "${var.http}"
-  iso_checksum        = "${var.iso_checksum}"
-  iso_url             = "${var.iso_url}"
-  mac_address         = "${var.mac_address}"
-  memory              = "${var.memory}"
-  output_directory    = "${var.output_dir}${var.vm_name}\\"
-  shutdown_command    = "sudo -S -E shutdown -P now"
-  shutdown_timeout    = "15m"
-  ssh_password        = "${var.password}"
-  ssh_timeout         = "1h"
-  ssh_username        = "${var.username}"
-  switch_name         = "${var.switch}"
-  temp_path           = "${var.build_temp}"
-  vm_name             = "${var.vm_name}"
+source "null" "server" {
+  ssh_host = "${var.ssh_host}"
+  ssh_username = "${var.ssh_username}"
+  ssh_password = "${var.ssh_password}"
+  communicator = "ssh"
 }
 
 build {
-  sources = ["source.hyperv-iso.ubuntu_vm"]
+  sources = ["source.null.server"]
+
+  provisioner "shell" {
+    inline = ["cloud-init status --wait"]
+  }
+
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    remote_folder   = "/var/tmp"
+    inline          = [
+      "growpart /dev/sda 3",
+      "pvresize /dev/sda3",
+      "lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv",
+      "resize2fs /dev/ubuntu-vg/ubuntu-lv",
+      "systemctl stop tmp.mount",
+      "systemctl mask tmp.mount"
+    ]
+  }
 
   provisioner "shell" {
     execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
@@ -244,7 +185,7 @@ build {
 
   provisioner "file" {
     destination = "${var.installer_script_folder}/toolset.json"
-    source      = "${path.root}/lib/virtual-environments/images/ubuntu/toolsets/toolset-2404.json"
+    source      = "${path.root}/lib/virtual-environments/images/ubuntu/toolsets/toolset-2604.json"
   }
 
   provisioner "shell" {
@@ -256,7 +197,7 @@ build {
   }
 
   provisioner "shell" {
-    environment_vars = ["IMAGE_VERSION=${var.image_version}", "IMAGEDATA_FILE=${var.imagedata_file}"]
+    environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "IMAGE_VERSION=${var.image_version}", "IMAGEDATA_FILE=${var.imagedata_file}"]
     execute_command  = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     scripts          = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-image-data.sh"]
   }
@@ -293,7 +234,7 @@ build {
   execute_command  = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
   scripts          = [
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-actions-cache.sh",
-                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-runner-package.sh",
+
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-apt-common.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-azcopy.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-azure-cli.sh",
@@ -302,9 +243,9 @@ build {
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-apache.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-aws-tools.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-clang.sh",
-                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-swift.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-cmake.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-codeql-bundle.sh",
+                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-awf.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-container-tools.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-dotnetcore-sdk.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-microsoft-edge.sh",
@@ -315,26 +256,24 @@ build {
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-git-lfs.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-github-cli.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-google-chrome.sh",
-		      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-google-cloud-cli.sh",
-		      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-haskell.sh",
+		                  "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-google-cloud-cli.sh",
+		                  "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-haskell.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-java-tools.sh",
 
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-kubernetes-tools.sh",
-                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-miniconda.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-kotlin.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-mysql.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-nginx.sh",
-		      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-nvm.sh",
+		                  "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-nvm.sh",
 
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-nodejs.sh",
+                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-copilot-cli.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-bazel.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-php.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-postgresql.sh",
-                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-pulumi.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-ruby.sh",
 
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-rust.sh",
-                      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-julia.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-selenium.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-packer.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-vcpkg.sh",
@@ -344,7 +283,7 @@ build {
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-pypy.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-python.sh",
                       "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-zstd.sh",
-		      "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-ninja.sh",
+		                  "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-ninja.sh",
                       "${path.root}/scripts/install-opentofu.sh"
                       ]
   }
@@ -378,6 +317,10 @@ build {
     execute_command   = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     scripts           = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-snap.sh"]
   }
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    script          = "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/list-dpkg.sh"
+  }
 
   provisioner "shell" {
     execute_command   = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
@@ -387,7 +330,7 @@ build {
 
   provisioner "shell" {
     execute_command     = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
-    pause_before        = "1m0s"
+    pause_before        = "5m0s"
     scripts             = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/cleanup.sh"]
     start_retry_timeout = "10m"
   }
@@ -408,12 +351,14 @@ build {
     environment_vars = ["MS_AGENT_URL=${var.ms_agent_url}", "MS_AGENT_FILENAME=${var.ms_agent_filename}", "MS_AGENT_PAT=${var.ms_agent_pat}", "MS_AGENT_ORG_URL=${var.ms_agent_org_url}", "MS_AGENT_POOL_NAME=${var.ms_agent_pool}"]
     scripts          = ["${path.root}/scripts/configure-buildagent.sh"]
   }
-  provisioner "shell" {
-    scripts          = ["${path.root}/scripts/configure-grafana-agent.sh"]
-  }
 
   provisioner "shell" {
     inline = ["sudo usermod -aG docker $USER", "sudo sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/g' /etc/ssh/sshd_config"]
+  }
+
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    inline          = ["find /tmp -mindepth 1 -delete"]
   }
 
 }

@@ -115,6 +115,19 @@ build {
 
   provisioner "shell" {
     execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    remote_folder   = "/var/tmp"
+    inline          = [
+      "growpart /dev/sda 3",
+      "pvresize /dev/sda3",
+      "lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv",
+      "resize2fs /dev/ubuntu-vg/ubuntu-lv",
+      "systemctl stop tmp.mount",
+      "systemctl mask tmp.mount"
+    ]
+  }
+
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     inline          = ["mkdir ${var.image_folder}", "chmod 777 ${var.image_folder}"]
   }
 
@@ -184,7 +197,7 @@ build {
   }
 
   provisioner "shell" {
-    environment_vars = ["IMAGE_VERSION=${var.image_version}", "IMAGEDATA_FILE=${var.imagedata_file}"]
+    environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "IMAGE_VERSION=${var.image_version}", "IMAGEDATA_FILE=${var.imagedata_file}"]
     execute_command  = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     scripts          = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-image-data.sh"]
   }
@@ -343,6 +356,11 @@ build {
 
   provisioner "shell" {
     inline = ["sudo usermod -aG docker $USER", "sudo sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/g' /etc/ssh/sshd_config"]
+  }
+
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    inline          = ["find /tmp -mindepth 1 -delete"]
   }
 
 }
