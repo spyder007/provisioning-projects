@@ -270,11 +270,17 @@ Function Invoke-ProvisionUnifiClient {
         $bodyJson = $body | ConvertTo-Json
 
         Write-Host "Provisioning with $apiUrl/client/provision"
-        $result = Invoke-RestMethod "$apiUrl/client/provision" -headers $headers -method Post -Body $bodyJson -ContentType 'application/json' -SkipHttpErrorCheck -SkipCertificateCheck
+        $response = Invoke-WebRequest "$apiUrl/client/provision" -Headers $headers -Method Post -Body $bodyJson -ContentType 'application/json' -SkipHttpErrorCheck -SkipCertificateCheck -UseBasicParsing
 
-        if ($false -eq $result.Success) {
+        if ([string]::IsNullOrWhiteSpace($response.Content)) {
+            throw "Provision request returned HTTP $($response.StatusCode) with an empty body"
+        }
+
+        $result = $response.Content | ConvertFrom-Json
+
+        if ($false -eq $result.Success -or $null -eq $result.data) {
             Write-Host "Error provisioning client: $($result | ConvertTo-Json -Depth 5)"
-            throw "Error provisioning client: $($result.Errors)"
+            throw "Error provisioning client (HTTP $($response.StatusCode)): $($result.Errors)"
         }
 
         return @{
