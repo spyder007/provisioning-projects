@@ -47,6 +47,8 @@ function Copy-PxVmTemplate {
         $memory = 2048,
         [int]
         $order = 999,
+        [int]
+        $upDelay = 0,
         [bool]
         $fullClone = $true,
         [string]
@@ -76,7 +78,7 @@ function Copy-PxVmTemplate {
     
     Write-Host "Copying Proxmox VM Template: $name"
     if ($bwlimit -gt 0) {
-        Write-Host "  Applying bandwidth throttling: $bwlimit MiB/s"
+        Write-Host "  Applying bandwidth throttling: $bwlimit KiB/s"
         $createAction = New-PveNodesQemuClone -PveTicket $ticket -Description $vmDescription -Name $name -newid $newId -node $pxNode -VmId $vmId -Full $fullClone -Storage $vmStorage -Bwlimit $bwlimit
     }
     else {
@@ -112,7 +114,11 @@ function Copy-PxVmTemplate {
     $ipconfig = @{ 0 = "ip=dhcp,ip6=dhcp" }
 
     Write-Host "Setting Proxmox VM Config: $name"
-    $config = Set-PveNodesQemuConfig -PveTicket $ticket -Cores $cpuCores -Memory "$memory" -Node $pxNode -VmId $newId -IpconfigN $ipconfig -netn $netConfig -Onboot $true -Startup "order=$order"
+    $startupString = "order=$order"
+    if ($upDelay -gt 0) {
+        $startupString += ",up=$upDelay"
+    }
+    $config = Set-PveNodesQemuConfig -PveTicket $ticket -Cores $cpuCores -Memory "$memory" -Node $pxNode -VmId $newId -IpconfigN $ipconfig -netn $netConfig -Onboot $true -Startup "$startupString"
 
     if (-not $config.IsSuccessStatusCode) {
         Write-Host "Failed to set VM configuration. Please check the parameters and try again."
@@ -294,7 +300,10 @@ Function Get-PxVmIpAddress {
         [Parameter(Mandatory = $true)]
         [string]$vmId,
         [Parameter(Mandatory = $true)]
-        [string]$pxNode
+        [string]$pxNode,
+        # Preferred: match the interface by MAC address, since guest interface names
+        # (eth0, ens18, enp6s18, ...) vary by naming scheme and NIC driver.
+        [string]$macAddress
     )
 
     $ticket = Invoke-ProxmoxLogin
@@ -304,9 +313,13 @@ Function Get-PxVmIpAddress {
     $response = Get-PveNodesQemuAgentNetworkGetInterfaces -PveTicket $ticket -Node $pxNode -VmId $vmId
 
     if ($response.IsSuccessStatusCode) {
-        $ipaddress = $response.Response.data.result | Where-Object { $_.name -eq "eth0" } | ForEach-Object { $_.'ip-addresses' } | Where-Object { $_.'ip-address-type' -eq "ipv4" } | ForEach-Object { $_."ip-address" }
+        $interfaces = $response.Response.data.result | Where-Object { $_.name -ne "lo" }
+        if (-not [string]::IsNullOrWhiteSpace($macAddress)) {
+            $interfaces = $interfaces | Where-Object { $_.'hardware-address' -eq $macAddress }
+        }
+        $ipaddress = $interfaces | ForEach-Object { $_.'ip-addresses' } | Where-Object { $_.'ip-address-type' -eq "ipv4" } | Select-Object -First 1 -ExpandProperty "ip-address"
         if ($null -eq $ipaddress) {
-            Write-Host "No MAC address found for VM ID: $vmId on node: $pxNode"
+            Write-Host "No IPv4 address found for VM ID: $vmId on node: $pxNode"
             return $null
         }
         return $ipaddress

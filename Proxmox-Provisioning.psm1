@@ -258,9 +258,25 @@ function Copy-PXUbuntuTemplateAndProvision {
         Write-Host "Using default VLAN 0"
     }
 
-    # Select the best storage pool on the selected node
+    # Select the best storage pool on the selected node.
+    # If this node has an explicit pool list configured (HostStoragePools), use it as-is
+    # instead of auto-discovering — some nodes only have "local-lvm" as real VM storage,
+    # which auto-discovery always excludes as reserved system storage.
     Write-Host "Selecting balanced storage pool on $($vmSettings.ClusterNode) for $($vmSettings.Name)..."
-    $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $vmSettings.ClusterNode -ExcludeStoragePools @("local-lvm", "local")
+    $nodeStoragePools = $null
+    if ($vmSettings.HostStoragePools) {
+        $nodeProperty = $vmSettings.HostStoragePools.PSObject.Properties[$vmSettings.ClusterNode]
+        if ($nodeProperty) {
+            $nodeStoragePools = @($nodeProperty.Value)
+        }
+    }
+
+    if ($nodeStoragePools -and $nodeStoragePools.Count -gt 0) {
+        $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $vmSettings.ClusterNode -StoragePools $nodeStoragePools
+    }
+    else {
+        $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $vmSettings.ClusterNode -ExcludeStoragePools @("local-lvm", "local")
+    }
     if ($null -ne $selectedStorage) {
         Write-Host "Selected storage pool: $selectedStorage"
     }
@@ -332,7 +348,7 @@ function Copy-PXUbuntuTemplateAndProvision {
         }  
     }
 
-    $ipaddress = Get-PxVmIpAddress -vmId $newVm.vmid -pxNode $newVm.node
+    $ipaddress = Get-PxVmIpAddress -vmId $newVm.vmid -pxNode $newVm.node -macAddress $macAddress.MacAddress
 
     Write-Host "New VM $($newVm.name) started with IP address $ipaddress"
 

@@ -34,7 +34,7 @@ function Add-PxNodeToRke2Cluster {
     If true, use the Unifi.psm1 to manage DNS entries.
 
     .PARAMETER bwlimit
-    Bandwidth limit in MiB/s for VM cloning operation. Default is 20480 MiB/s (20 GiB/s). Use 0 for no limit.
+    Bandwidth limit in KiB/s for VM cloning operation (matches the underlying Proxmox API/New-PveNodesQemuClone -Bwlimit unit). Default is 20480 KiB/s (~20 MiB/s). Use 0 for no limit.
 
     .PARAMETER rke2Version
     Specific RKE2 version to install (e.g., "v1.28.5+rke2r1"). If specified, takes precedence over rke2Channel.
@@ -154,7 +154,7 @@ function New-PxRke2ClusterNode {
     The base folder where the VM information will be stored.
 
     .PARAMETER bwlimit
-    Bandwidth limit in MiB/s for VM cloning operation. Default is 20480 MiB/s (20 GiB/s). Use 0 for no limit.
+    Bandwidth limit in KiB/s for VM cloning operation (matches the underlying Proxmox API/New-PveNodesQemuClone -Bwlimit unit). Default is 20480 KiB/s (~20 MiB/s). Use 0 for no limit.
 
     .PARAMETER rke2Version
     Specific RKE2 version to install (e.g., "v1.28.5+rke2r1"). If specified, takes precedence over rke2Channel.
@@ -233,7 +233,7 @@ function New-PxRke2ClusterNode {
 
     if (-not [string]::IsNullOrWhiteSpace($targetNode)) {
         if ($participatingNodes -notcontains $targetNode) {
-            Write-Error "Requested targetNode '$targetNode' is not a participating node. Set RKE2_PROVISION_HOST_TEMPLATES to include a template for it (e.g. '{\"pxhp\":999,\"pmxdell\":998}')."
+            Write-Error "Requested targetNode '$targetNode' is not a participating node. Set RKE2_PROVISION_HOST_TEMPLATES to include a template for it (e.g. '{`"pxhp`":999,`"pmxdell`":998}')."
             if ($useUnifi -and $null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
@@ -261,7 +261,7 @@ function New-PxRke2ClusterNode {
     # Resolve the template VM ID for the selected host and confirm it exists there.
     $selectedTemplateId = $hostTemplates[$selectedNode]
     if ([string]::IsNullOrWhiteSpace("$selectedTemplateId") -or [int]"$selectedTemplateId" -le 0) {
-        Write-Error "No template VM ID configured for host '$selectedNode'. Set RKE2_PROVISION_HOST_TEMPLATES with a template for every participating host (e.g. '{\"pxhp\":999,\"pmxdell\":998}')."
+        Write-Error "No template VM ID configured for host '$selectedNode'. Set RKE2_PROVISION_HOST_TEMPLATES with a template for every participating host (e.g. '{`"pxhp`":999,`"pmxdell`":998}')."
         if ($useUnifi -and $null -ne $macAddress) {
             Remove-UnifiClient -macAddress $macAddress.MacAddress
         }
@@ -276,9 +276,22 @@ function New-PxRke2ClusterNode {
         return;
     }
 
-    # Select the best storage pool on the selected node
+    # Select the best storage pool on the selected node.
+    # If this node has an explicit pool list configured (RKE2_PROVISION_HOST_STORAGE_POOLS),
+    # use it as-is instead of auto-discovering — some nodes only have "local-lvm" as real VM
+    # storage, which auto-discovery always excludes as reserved system storage.
     Write-Host "Selecting balanced storage pool on $selectedNode for $machineName..."
-    $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $selectedNode -ExcludeStoragePools @("local-lvm", "local")
+    $nodeStoragePools = $null
+    if ($rkeSettings.hostStoragePools -and $rkeSettings.hostStoragePools.ContainsKey($selectedNode)) {
+        $nodeStoragePools = @($rkeSettings.hostStoragePools[$selectedNode])
+    }
+
+    if ($nodeStoragePools -and $nodeStoragePools.Count -gt 0) {
+        $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $selectedNode -StoragePools $nodeStoragePools
+    }
+    else {
+        $selectedStorage = Get-BalancedStoragePool -ProxmoxNode $selectedNode -ExcludeStoragePools @("local-lvm", "local")
+    }
     if ($null -ne $selectedStorage) {
         Write-Host "Selected storage pool: $selectedStorage"
     }
@@ -287,7 +300,9 @@ function New-PxRke2ClusterNode {
         $selectedStorage = $rkeSettings.clusterNodeStorage
     }
 
-    $success = Copy-PxVmTemplate -pxNode $selectedNode -vmId ([int]$selectedTemplateId) -name $machineName -vmDescription "RKE2 Node for $clusterName" -newIdMin $clusterInfo.MinVmId -newIdMax $clusterInfo.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -vmStorage $selectedStorage -bwlimit $bwlimit
+    $startupSchedule = Get-Rke2NodeStartupSchedule -clusterTier $clusterInfo.ClusterTier -nodeType $nodeType
+
+    $success = Copy-PxVmTemplate -pxNode $selectedNode -vmId ([int]$selectedTemplateId) -name $machineName -vmDescription "RKE2 Node for $clusterName" -newIdMin $clusterInfo.MinVmId -newIdMax $clusterInfo.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -order $startupSchedule.Order -upDelay $startupSchedule.UpDelay -vmStorage $selectedStorage -bwlimit $bwlimit
 
     if (-not $success) {
         Write-Error "Could not copy VM Template for $machineName"
@@ -1023,8 +1038,16 @@ function Get-ClusterInfo {
         $minVmId = $info.minVmId
     }
 
+    if ([string]::IsNullOrWhiteSpace($info.tier)) {
+        Write-Warning "Cluster $clusterName has no 'tier' set in info.json, defaulting to 'nonproduction' for startup ordering."
+        $clusterTier = "nonproduction"
+    }
+    else {
+        $clusterTier = $info.tier
+    }
+
     $clusterNodes = Invoke-K8CommandJson "get nodes" -clusterName $clusterName
-    
+
     $clusterVmPrefix = Get-ClusterVmPrefix($clusterName)
     $currentNodes = $clusterNodes.items | Where-Object { $_.metadata.name -like "$clusterVmPrefix-*" }
 
@@ -1033,11 +1056,56 @@ function Get-ClusterInfo {
 
     return @{
         ClusterName         = $clusterName
+        ClusterTier         = $clusterTier
         VirtualMachines     = $currentNodes
         Stats               = $nodeStats
         VirtualMachineNames = $currentNodeNames
         MaxVmId             = $maxVmId
         MinVmId             = $minVmId
+    }
+}
+
+function Get-Rke2NodeStartupSchedule {
+    <#
+    .SYNOPSIS
+    Compute the Proxmox startup order and boot delay for an RKE2 node.
+
+    .DESCRIPTION
+    On a Proxmox host reboot, VMs with a lower "order" value start first, and "up" is
+    the number of seconds Proxmox waits after starting a VM before starting the next one.
+    Clusters are booted tier-by-tier (internal, then production, then nonproduction), and
+    within a cluster, servers boot before agents so etcd/the API server are up before
+    workloads try to join.
+
+    .PARAMETER clusterTier
+    The cluster's tier, from info.json: "internal", "production", or "nonproduction".
+
+    .PARAMETER nodeType
+    The type of node being started: "first-server", "server", or "agent".
+
+    .EXAMPLE
+    PS> Get-Rke2NodeStartupSchedule -clusterTier "production" -nodeType "agent"
+    #>
+    param(
+        [ValidateSet("internal", "production", "nonproduction")]
+        [string] $clusterTier = "nonproduction",
+        [ValidateSet("first-server", "server", "agent")]
+        [string] $nodeType
+    )
+
+    $tierBaseOrder = @{
+        internal      = 10
+        production    = 20
+        nonproduction = 30
+    }
+
+    $isServer = ($nodeType -eq "first-server" -or $nodeType -eq "server")
+    $order = $tierBaseOrder[$clusterTier] + $(if ($isServer) { 0 } else { 5 })
+    $upDelay = $(if ($isServer) { 30 } else { 60 })
+
+    return @{
+        Order   = $order
+        UpDelay = $upDelay
     }
 }
 
@@ -1312,6 +1380,7 @@ Function Set-PxRke2Settings {
         $secretsVariableFile,
         $baseVmcxPath,
         $hostTemplates,
+        $hostStoragePools,
         $baseVmUsername,
         $baseVmPassword,
         $minVmId,
@@ -1321,13 +1390,13 @@ Function Set-PxRke2Settings {
     )
 
     if ($null -ne $clusterStorage -and -not (Test-Path $clusterStorage)) {
-        Write-Error "Invalid Cluster Storage Path $clusterStorage"
-        return;
+        Write-Error "Invalid Cluster Storage Path $clusterStorage. Skipping this setting; all other settings will still be applied."
+        $clusterStorage = $null
     }
-    
+
     if ($null -ne $secretsVariableFile -and -not (Test-Path $secretsVariableFile)) {
-        Write-Error "Invalid Secrets Path $secretsVariableFile"
-        return;
+        Write-Error "Invalid Secrets Path $secretsVariableFile. Skipping this setting; all other settings will still be applied."
+        $secretsVariableFile = $null
     }
 
     if ($null -ne $clusterStorage) {
@@ -1350,6 +1419,13 @@ Function Set-PxRke2Settings {
         $hostTemplatesJson = if ($hostTemplates -is [string]) { $hostTemplates } else { $hostTemplates | ConvertTo-Json -Compress }
         $env:RKE2_PROVISION_HOST_TEMPLATES = "$hostTemplatesJson"
         [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_HOST_TEMPLATES', "$hostTemplatesJson", [System.EnvironmentVariableTarget]::User)
+    }
+
+    if ($null -ne $hostStoragePools) {
+        # Accept either a hashtable of node -> pool name list, or a JSON string; persist as JSON.
+        $hostStoragePoolsJson = if ($hostStoragePools -is [string]) { $hostStoragePools } else { $hostStoragePools | ConvertTo-Json -Compress }
+        $env:RKE2_PROVISION_HOST_STORAGE_POOLS = "$hostStoragePoolsJson"
+        [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_HOST_STORAGE_POOLS', "$hostStoragePoolsJson", [System.EnvironmentVariableTarget]::User)
     }
 
     if ($null -ne $baseVmUsername) {
@@ -1379,10 +1455,99 @@ Function Set-PxRke2Settings {
 
     if ($null -ne $clusterNodeStorage) {
         $env:RKE2_PROVISION_CLUSTER_NODE_STORAGE = "$clusterNodeStorage"
-        [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_CLUSTER_NODE_STORAGE', "$clusterStorage", [System.EnvironmentVariableTarget]::User)
+        [System.Environment]::SetEnvironmentVariable('RKE2_PROVISION_CLUSTER_NODE_STORAGE', "$clusterNodeStorage", [System.EnvironmentVariableTarget]::User)
     }
 
     $Script:px_rke2Settings = Get-PxRke2SettingsFromEnvironment
+}
+
+function Export-PxProvisioningSettings {
+    <#
+    .SYNOPSIS
+    Save the current Proxmox connection and RKE2 provisioning settings to a JSON file.
+
+    .DESCRIPTION
+    Captures Get-ProxmoxSettings (Proxmox host/API token) and Get-PxRke2Settings
+    (node prefix, cluster storage, host/template map, VM id range, etc.) into a single
+    JSON file, so a whole cluster's configuration can be swapped in later with
+    Import-PxProvisioningSettings instead of re-entering every value by hand.
+
+    .PARAMETER Path
+    File path to write the JSON settings to.
+
+    .EXAMPLE
+    PS> Export-PxProvisioningSettings -Path .\settings\gcluster.json
+
+    .EXAMPLE
+    PS> Export-PxProvisioningSettings -Path .\settings\pmxblue.json
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Path
+    )
+
+    Import-Module ./Proxmox-Wrapper.psm1 -Force
+
+    $settings = @{
+        proxmox = Get-ProxmoxSettings
+        rke2    = Get-PxRke2Settings
+    }
+
+    $settings | ConvertTo-Json -Depth 5 | Set-Content -Path $Path
+    Write-Host "Saved provisioning settings to $Path"
+}
+
+function Import-PxProvisioningSettings {
+    <#
+    .SYNOPSIS
+    Load Proxmox connection and RKE2 provisioning settings from a JSON file.
+
+    .DESCRIPTION
+    Reads a JSON file previously written by Export-PxProvisioningSettings and applies it
+    via Set-ProxmoxSettings and Set-PxRke2Settings, updating both the current session and
+    the persisted user environment variables. Use this to flip between cluster
+    configurations (e.g. the existing cluster vs. gcluster).
+
+    .PARAMETER Path
+    File path to read the JSON settings from.
+
+    .EXAMPLE
+    PS> Import-PxProvisioningSettings -Path .\settings\gcluster.json
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Path
+    )
+
+    if (-not (Test-Path $Path)) {
+        Write-Error "Settings file not found: $Path"
+        return
+    }
+
+    Import-Module ./Proxmox-Wrapper.psm1 -Force
+
+    $settings = Get-Content -Raw -Path $Path | ConvertFrom-Json
+
+    Set-ProxmoxSettings -hostsAndPorts $settings.proxmox.hostsAndPorts -apiToken $settings.proxmox.apiToken
+
+    Set-PxRke2Settings `
+        -nodePrefix $settings.rke2.nodePrefix `
+        -clusterStorage $settings.rke2.clusterStorage `
+        -secretsVariableFile $settings.rke2.secretsVariableFile `
+        -hostTemplates ($settings.rke2.hostTemplates | ConvertTo-Json -Compress) `
+        -hostStoragePools ($settings.rke2.hostStoragePools | ConvertTo-Json -Compress) `
+        -baseVmUsername $settings.rke2.baseVmUsername `
+        -baseVmPassword $settings.rke2.baseVmPassword `
+        -minVmId $settings.rke2.minVmId `
+        -maxVmId $settings.rke2.maxVmId `
+        -clusterNode $settings.rke2.clusterNode `
+        -clusterNodeStorage $settings.rke2.clusterNodeStorage
+
+    # Discard the cached settings so the next Get-PxRke2Settings call re-reads the
+    # environment variables Set-PxRke2Settings just wrote, rather than a stale copy.
+    $Script:px_rke2Settings = $null
+
+    Write-Host "Loaded provisioning settings from $Path and applied them to the current session."
 }
 
 function Get-PxRke2SettingsFromEnvironment {
@@ -1481,6 +1646,32 @@ function Get-PxRke2SettingsFromEnvironment {
         $hostTemplates = @{ "$clusterNode" = 0 }
     }
 
+    # Parse per-host storage pool lists from JSON environment variable.
+    # Maps each participating Proxmox host to the list of storage pools eligible for balancing
+    # on that host. Needed because pool layout varies per node/cluster (e.g. some nodes only
+    # have "local-lvm" as real VM storage, while Get-BalancedStoragePool's auto-discovery
+    # unconditionally excludes "local-lvm" as reserved system storage).
+    # Example: {"pmxblack": ["local-lvm"], "pmxblue": ["local-lvm"]}
+    $hostStoragePoolsJson = $env:RKE2_PROVISION_HOST_STORAGE_POOLS
+    if ([string]::IsNullOrWhiteSpace($hostStoragePoolsJson)) {
+        $hostStoragePoolsJson = [System.Environment]::GetEnvironmentVariable('RKE2_PROVISION_HOST_STORAGE_POOLS', [System.EnvironmentVariableTarget]::User)
+    }
+
+    $hostStoragePools = $null
+    if (-not [string]::IsNullOrWhiteSpace($hostStoragePoolsJson)) {
+        try {
+            $hostStoragePools = $hostStoragePoolsJson | ConvertFrom-Json -AsHashtable
+        }
+        catch {
+            Write-Warning "Failed to parse RKE2_PROVISION_HOST_STORAGE_POOLS: $_. Falling back to auto-discovery."
+            $hostStoragePools = $null
+        }
+    }
+
+    if ($null -eq $hostStoragePools) {
+        $hostStoragePools = @{}
+    }
+
     return @{
         nodePrefix          = "$nodePrefix"
         clusterStorage      = "$clusterStorage"
@@ -1492,6 +1683,7 @@ function Get-PxRke2SettingsFromEnvironment {
         clusterNode         = "$clusterNode"
         clusterNodeStorage  = "$clusterNodeStorage"
         hostTemplates       = $hostTemplates
+        hostStoragePools    = $hostStoragePools
     }
 }
 
