@@ -14,15 +14,21 @@ autoinstall:
             name: "en*"
           dhcp4: yes
           nameservers:
-            addresses: [8.8.8.8, 1.1.1.1]
+            addresses: [192.168.1.1, 8.8.8.8]
+  apt:
+    preserve_sources_list: false
+    primary:
+      - arches: [default]
+        uri: "http://archive.ubuntu.com/ubuntu"
+    security:
+      - arches: [default]
+        uri: "http://security.ubuntu.com/ubuntu"
   ssh:
     install-server: true
-  packages:
-    - apt-transport-https
-    - ca-certificates
-    - curl
-    - qemu-guest-agent
   late-commands:
+    - cp /etc/resolv.conf /target/etc/resolv.conf
+    - curtin in-target -- apt-get update
+    - curtin in-target -- apt-get install -y qemu-guest-agent
     - curtin in-target -- systemctl enable qemu-guest-agent
     - echo '{{username}} ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/{{username}}
 

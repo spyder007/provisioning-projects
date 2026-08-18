@@ -28,8 +28,8 @@ Build-PXUbuntuTemplate -TemplateFile .\templates\proxmox\ubuntu-base\ubuntu-2404
 
 | Variable             | Type         | Default                                            | Description                                     | Required in Secret Variable File |
 | -------------------- | ------------ | -------------------------------------------------- | ----------------------------------------------- | -------------------------------- |
-| `px_user`            | string       | `""`                                               | Proxmox username (required in secrets file)     | `true`                           |
-| `px_password`        | string       | `""`                                               | Proxmox password (required in secrets file)     | `true`                           |
+| `px_user`            | string       | `""`                                               | Proxmox API token user+id (user@realm!tokenid)  | `true`                           |
+| `px_token`           | string       | `""`                                               | Proxmox API token secret                        | `true`                           |
 | `username`           | string       | `"ubuntu"`                                         | SSH username for initial login                  | `true`                           |
 | `password`           | string       | `"ubuntu"`                                         | SSH password for initial login                  | `true`                           |
 | `px_node`            | string       | `"pmxdell"`                                        | Proxmox node name where the VM will be created  |                                  |
@@ -54,11 +54,15 @@ Build-PXUbuntuTemplate -TemplateFile .\templates\proxmox\ubuntu-base\ubuntu-2404
 ## Installed Software
 
 - ssh server (see Notes for configuration details)
-- linux-cloud-tools-virtual
 - apt-transport-https
 - ca-certificates
 - curl
 - nfs-common
+- qemu-guest-agent
+
+Most packages are installed by `base-prov.sh` on first boot rather than via autoinstall's `packages:` list. Ubuntu's autoinstall/curtin runs package installs inside a `/target` chroot that does not reliably inherit DNS resolution during a fully unattended (non-interactive) install, causing intermittent/consistent `Unable to locate package` failures.
+
+`qemu-guest-agent` is the one exception: it's installed explicitly in `user-data`'s `late-commands` (with `/etc/resolv.conf` copied into `/target` first, to work around the DNS issue above) rather than deferred to `base-prov.sh`, because Packer's Proxmox builder discovers the VM's IP via the QEMU guest agent — deferring its install to a script that itself requires SSH creates a circular dependency that hangs the build indefinitely.
 
 ## Notes
 

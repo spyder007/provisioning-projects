@@ -87,9 +87,10 @@ variable "px_user" {
   default = ""
 }
 
-variable "px_password" {
-  type    = string
-  default = ""
+variable "px_token" {
+  type      = string
+  default   = ""
+  sensitive = true
 }
 
 variable "runner_ip_address" {
@@ -125,6 +126,8 @@ source "proxmox-iso" "ubuntu_vm" {
   scsi_controller         = "virtio-scsi-single"
   http_directory           = "${var.http}"
   insecure_skip_tls_verify = true
+  qemu_agent               = true
+  task_timeout             = "5m"
 
   boot_iso {
     iso_checksum        = "${var.iso_checksum}"
@@ -147,7 +150,7 @@ source "proxmox-iso" "ubuntu_vm" {
   template_description = "Ubuntu 24.04 Base Image, generated on ${timestamp()}"
   template_name        = "ubuntu-2404-base"
   username             = "${var.px_user}"
-  password             = "${var.px_password}"
+  token                = "${var.px_token}"
 
   cpu_type            = "host"
   cores               = "${var.cpus}"
