@@ -394,6 +394,51 @@ Function Wait-QemuAgent {
     return $false
 }
 
+Function Invoke-PxVmGuestCommand {
+    <#
+    .SYNOPSIS
+    Run a command inside a VM through the QEMU guest agent and wait for it to finish.
+
+    .DESCRIPTION
+    The agent runs commands as root. Returns an object with ExitCode, Stdout and Stderr,
+    or $null if the command could not be started or did not finish within the timeout.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$vmId,
+        [Parameter(Mandatory = $true)]
+        [string]$pxNode,
+        [Parameter(Mandatory = $true)]
+        [string[]]$command,
+        [int]$timeoutSeconds = 120
+    )
+
+    $ticket = Invoke-ProxmoxLogin
+
+    $exec = New-PveNodesQemuAgentExec -PveTicket $ticket -Node $pxNode -Vmid $vmId -Command $command
+    if (-not $exec.IsSuccessStatusCode) {
+        Write-Error "Failed to start guest command on VM ${vmId}: $($exec | ConvertTo-Json -Depth 5)"
+        return $null
+    }
+
+    $guestPid = $exec.Response.data.pid
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+        $status = Get-PveNodesQemuAgentExecStatus -PveTicket $ticket -Node $pxNode -Vmid $vmId -Pid_ $guestPid
+        if ($status.IsSuccessStatusCode -and $status.Response.data.exited -eq 1) {
+            return [pscustomobject]@{
+                ExitCode = [int]$status.Response.data.exitcode
+                Stdout   = $status.Response.data.'out-data'
+                Stderr   = $status.Response.data.'err-data'
+            }
+        }
+    }
+
+    Write-Error "Guest command on VM $vmId did not finish within $timeoutSeconds seconds."
+    return $null
+}
+
 Function Remove-PxVmById {
     param(
         [Parameter(Mandatory = $true)]

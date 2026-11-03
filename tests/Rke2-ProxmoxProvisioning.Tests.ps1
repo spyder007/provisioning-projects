@@ -741,7 +741,258 @@ Describe "Test-ClusterConnectionInfo" {
     }
 }
 
+Describe "Get-Rke2NodeCurrentProxmoxHost" {
+    Context "When looking up a node's current Proxmox host" {
+        It "Should return the VM's node when found" {
+            Mock Get-PxVmByName -ModuleName Rke2-ProxmoxProvisioning { return @{ node = "pmxdell" } }
+
+            $result = Get-Rke2NodeCurrentProxmoxHost -MachineName "gk-test-srv-01a"
+            $result | Should -Be "pmxdell"
+        }
+
+        It "Should return an empty string when the VM cannot be found" {
+            Mock Get-PxVmByName -ModuleName Rke2-ProxmoxProvisioning { return $null }
+
+            $result = Get-Rke2NodeCurrentProxmoxHost -MachineName "gk-test-srv-01a" -WarningAction SilentlyContinue
+            $result | Should -Be ""
+        }
+    }
+}
+
+Describe "Invoke-Rke2NodeReplacement" {
+    Context "When the node to replace does not exist" {
+        It "Should fail without provisioning anything" {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return @{ items = @() }
+            }
+            Mock Add-PxNodeToRke2Cluster -ModuleName Rke2-ProxmoxProvisioning { }
+
+            $result = Invoke-Rke2NodeReplacement -ClusterName $script:TestClusterName -DnsDomain "test.local" -MachineName "does-not-exist" -ErrorAction SilentlyContinue
+
+            $result.Success | Should -Be $false
+            Should -Invoke Add-PxNodeToRke2Cluster -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
+
+    Context "When the replacement node's IP does not match what was provisioned" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return @{
+                    items = @(
+                        @{
+                            metadata = @{
+                                name   = "gk-test-agt-001"
+                                labels = @{}
+                            }
+                            status   = @{
+                                addresses = @(@{ type = "InternalIP"; address = "10.0.0.50" })
+                            }
+                        }
+                    )
+                }
+            }
+            Mock Get-Rke2NodeCurrentProxmoxHost -ModuleName Rke2-ProxmoxProvisioning { return "pmxdell" }
+            Mock Add-PxNodeToRke2Cluster -ModuleName Rke2-ProxmoxProvisioning {
+                return @{ success = $true; machineName = "gk-test-agt-002"; ipAddress = "10.0.0.51" }
+            }
+            Mock Wait-K8NodeReady -ModuleName Rke2-ProxmoxProvisioning { return $true }
+            Mock Remove-NodeFromPxRke2Cluster -ModuleName Rke2-ProxmoxProvisioning { }
+        }
+
+        It "Should abort and leave the old node in place instead of removing it" {
+            $result = Invoke-Rke2NodeReplacement -ClusterName $script:TestClusterName -DnsDomain "test.local" -MachineName "gk-test-agt-001" -ErrorAction SilentlyContinue
+
+            $result.Success | Should -Be $false
+            $result.OldMachineName | Should -Be "gk-test-agt-001"
+            Should -Invoke Remove-NodeFromPxRke2Cluster -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
+
+    Context "When replacing a server would drop below quorum" {
+        BeforeAll {
+            # Only 2 servers exist before the replacement, so after the new one is added
+            # (3 total: the outgoing node, its untouched peer, and the replacement) removing
+            # the outgoing node would drop the cluster to 2 - below the 3-server quorum floor.
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return @{
+                    items = @(
+                        @{
+                            metadata = @{
+                                name   = "gk-test-srv-001"
+                                labels = @{ "node-role.kubernetes.io/control-plane" = "true" }
+                            }
+                            status   = @{
+                                addresses = @(@{ type = "InternalIP"; address = "10.0.0.60" })
+                            }
+                        },
+                        @{
+                            metadata = @{ name = "gk-test-srv-002"; labels = @{ "node-role.kubernetes.io/control-plane" = "true" } }
+                        },
+                        @{
+                            metadata = @{
+                                name   = "gk-test-srv-003"
+                                labels = @{ "node-role.kubernetes.io/control-plane" = "true" }
+                            }
+                            status   = @{
+                                addresses = @(@{ type = "InternalIP"; address = "10.0.0.60" })
+                            }
+                        }
+                    )
+                }
+            }
+            Mock Get-Rke2NodeCurrentProxmoxHost -ModuleName Rke2-ProxmoxProvisioning { return "pmxdell" }
+            Mock Add-PxNodeToRke2Cluster -ModuleName Rke2-ProxmoxProvisioning {
+                return @{ success = $true; machineName = "gk-test-srv-003"; ipAddress = "10.0.0.60" }
+            }
+            Mock Wait-K8NodeReady -ModuleName Rke2-ProxmoxProvisioning { return $true }
+            Mock Test-EtcdClusterHealth -ModuleName Rke2-ProxmoxProvisioning { return $true }
+            Mock Remove-NodeFromPxRke2Cluster -ModuleName Rke2-ProxmoxProvisioning { }
+        }
+
+        It "Should add the replacement but skip removing the old server" {
+            $result = Invoke-Rke2NodeReplacement -ClusterName $script:TestClusterName -DnsDomain "test.local" -MachineName "gk-test-srv-001" -WarningAction SilentlyContinue
+
+            $result.Success | Should -Be $true
+            $result.Replaced | Should -Be $false
+            $result.NewMachineName | Should -Be "gk-test-srv-003"
+            Should -Invoke Remove-NodeFromPxRke2Cluster -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
+}
+
 AfterAll {
     # Clean up
     Write-Host "Tests completed"
+}
+
+Describe "Sync-ClusterDns" {
+    BeforeAll {
+        function New-TestNode($name, $ip, [bool]$server) {
+            $labels = @{}
+            if ($server) { $labels["node-role.kubernetes.io/control-plane"] = "true" }
+            return [PSCustomObject]@{
+                metadata = [PSCustomObject]@{ name = $name; labels = [PSCustomObject]$labels }
+                status   = [PSCustomObject]@{ addresses = @([PSCustomObject]@{ type = "InternalIP"; address = $ip }) }
+            }
+        }
+        function New-TestRecord($ip) { return [PSCustomObject]@{ ipAddress = $ip; recordType = "A" } }
+
+        # Ensure the Unifi commands exist so they can be mocked even if Unifi.psm1 failed to import
+        if (-not (Get-Command Get-ClusterDns -ErrorAction SilentlyContinue)) { function global:Get-ClusterDns { param($clusterName, $dnsZone) } }
+        if (-not (Get-Command Update-ClusterDns -ErrorAction SilentlyContinue)) { function global:Update-ClusterDns { param($clusterDnsRecord) } }
+    }
+
+    Context "When a traffic record points at a node of another cluster" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ items = @(
+                    (New-TestNode "srv-1" "10.0.0.1" $true),
+                    (New-TestNode "agt-1" "10.0.0.10" $false),
+                    (New-TestNode "agt-2" "10.0.0.11" $false)
+                ) }
+            }
+            Mock Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{
+                    name         = "test"
+                    controlPlane = @((New-TestRecord "10.0.0.1"))
+                    traffic      = @((New-TestRecord "10.0.0.10"), (New-TestRecord "10.0.0.11"), (New-TestRecord "10.0.0.24"))
+                }
+            }
+            Mock Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { return $clusterDnsRecord }
+        }
+
+        It "Removes only the stale traffic IP" {
+            $result = Sync-ClusterDns -clusterName "test" -WarningAction SilentlyContinue
+            $result.StaleTraffic | Should -Be @("10.0.0.24")
+            $result.StaleControlPlane.Count | Should -Be 0
+            $result.Updated | Should -BeTrue
+            Should -Invoke Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 1 -ParameterFilter {
+                ($clusterDnsRecord.traffic.ipAddress -join ",") -eq "10.0.0.10,10.0.0.11" -and
+                ($clusterDnsRecord.controlPlane.ipAddress -join ",") -eq "10.0.0.1"
+            }
+        }
+
+        It "Does not update with -WhatIf" {
+            $result = Sync-ClusterDns -clusterName "test" -WhatIf -WarningAction SilentlyContinue
+            $result.StaleTraffic | Should -Be @("10.0.0.24")
+            $result.Updated | Should -BeFalse
+            Should -Invoke Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 0 -Scope It
+        }
+    }
+
+    Context "When a server IP is in the traffic pool" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ items = @(
+                    (New-TestNode "srv-1" "10.0.0.1" $true),
+                    (New-TestNode "agt-1" "10.0.0.10" $false)
+                ) }
+            }
+            Mock Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{
+                    name         = "test"
+                    controlPlane = @((New-TestRecord "10.0.0.1"))
+                    traffic      = @((New-TestRecord "10.0.0.10"), (New-TestRecord "10.0.0.1"))
+                }
+            }
+            Mock Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { return $clusterDnsRecord }
+        }
+
+        It "Treats it as stale" {
+            $result = Sync-ClusterDns -clusterName "test" -WarningAction SilentlyContinue
+            $result.StaleTraffic | Should -Be @("10.0.0.1")
+        }
+    }
+
+    Context "When the pools match the nodes" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ items = @((New-TestNode "srv-1" "10.0.0.1" $true), (New-TestNode "agt-1" "10.0.0.10" $false)) }
+            }
+            Mock Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ name = "test"; controlPlane = @((New-TestRecord "10.0.0.1")); traffic = @((New-TestRecord "10.0.0.10")) }
+            }
+            Mock Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { }
+        }
+
+        It "Makes no update" {
+            $result = Sync-ClusterDns -clusterName "test"
+            $result.Updated | Should -BeFalse
+            Should -Invoke Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
+
+    Context "When the node list cannot be retrieved" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning { return $null }
+            Mock Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { }
+            Mock Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { }
+        }
+
+        It "Changes nothing" {
+            $result = Sync-ClusterDns -clusterName "test" -WarningAction SilentlyContinue
+            $result | Should -BeNullOrEmpty
+            Should -Invoke Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 0
+            Should -Invoke Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
+
+    Context "When every traffic record would be removed" {
+        BeforeAll {
+            Mock Invoke-K8CommandJson -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ items = @((New-TestNode "srv-1" "10.0.0.1" $true)) }
+            }
+            Mock Get-ClusterDns -ModuleName Rke2-ProxmoxProvisioning {
+                return [PSCustomObject]@{ name = "test"; controlPlane = @((New-TestRecord "10.0.0.1")); traffic = @((New-TestRecord "10.0.0.10")) }
+            }
+            Mock Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning { }
+        }
+
+        It "Refuses to empty the pool" {
+            $result = Sync-ClusterDns -clusterName "test" -WarningAction SilentlyContinue
+            $result.StaleTraffic.Count | Should -Be 0
+            $result.Updated | Should -BeFalse
+            Should -Invoke Update-ClusterDns -ModuleName Rke2-ProxmoxProvisioning -Times 0
+        }
+    }
 }

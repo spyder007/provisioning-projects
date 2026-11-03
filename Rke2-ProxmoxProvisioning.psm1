@@ -1,3 +1,9 @@
+# Applied to every node's config at provisioning time and removed once
+# Invoke-PxVmHardwareCleanup's power cycle is done (see Complete-Rke2NodeProvisioning).
+# Keeps DaemonSet pods from scheduling - and pulling images - onto a node that Proxmox may
+# still hard-power-cycle for hardware cleanup.
+$script:Rke2ProvisioningTaint = "gerega.net/provisioning=true:NoSchedule"
+
 function Add-PxNodeToRke2Cluster {
     <#
     .SYNOPSIS
@@ -114,6 +120,16 @@ function Add-PxNodeToRke2Cluster {
                 }
                 $clusterDns = Update-ClusterDns $clusterDns
             }
+
+            # A reused IP may still be in another cluster's pools if that cluster's node removal missed it.
+            foreach ($knownCluster in Get-Rke2ClusterNames) {
+                try {
+                    $null = Sync-ClusterDns -clusterName $knownCluster
+                }
+                catch {
+                    Write-Warning "Failed to sync cluster DNS records for '$knownCluster': $_"
+                }
+            }
         }
     }
     return $nodeDetail;
@@ -226,14 +242,14 @@ function New-PxRke2ClusterNode {
     $vmSettings = Get-PxVmSettings -vmSize $vmSize
 
     # Select the best host based on available capacity headroom.
-    # hostTemplates maps each participating Proxmox host to its own template VM ID
-    # (templates cannot be cloned across hosts on local storage, so each host has one).
+    # hostTemplates just enumerates the participating Proxmox hosts here; rke-node builds
+    # each VM from ISO directly, so there is no per-host template VM ID to resolve anymore.
     $hostTemplates = $rkeSettings.hostTemplates
     $participatingNodes = @($hostTemplates.Keys)
 
     if (-not [string]::IsNullOrWhiteSpace($targetNode)) {
         if ($participatingNodes -notcontains $targetNode) {
-            Write-Error "Requested targetNode '$targetNode' is not a participating node. Set RKE2_PROVISION_HOST_TEMPLATES to include a template for it (e.g. '{`"pxhp`":999,`"pmxdell`":998}')."
+            Write-Error "Requested targetNode '$targetNode' is not a participating node. Set RKE2_PROVISION_HOST_TEMPLATES to include it (e.g. '{`"pxhp`":999,`"pmxdell`":998}')."
             if ($useUnifi -and $null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
@@ -256,24 +272,6 @@ function New-PxRke2ClusterNode {
     else {
         $selectedNode = $participatingNodes[0]
         Write-Host "Using configured node: $selectedNode (single node configuration)"
-    }
-
-    # Resolve the template VM ID for the selected host and confirm it exists there.
-    $selectedTemplateId = $hostTemplates[$selectedNode]
-    if ([string]::IsNullOrWhiteSpace("$selectedTemplateId") -or [int]"$selectedTemplateId" -le 0) {
-        Write-Error "No template VM ID configured for host '$selectedNode'. Set RKE2_PROVISION_HOST_TEMPLATES with a template for every participating host (e.g. '{`"pxhp`":999,`"pmxdell`":998}')."
-        if ($useUnifi -and $null -ne $macAddress) {
-            Remove-UnifiClient -macAddress $macAddress.MacAddress
-        }
-        return;
-    }
-
-    if (-not (Test-PxVmTemplateOnNode -PxNode $selectedNode -TemplateVmId ([int]$selectedTemplateId))) {
-        Write-Error "Template VM $selectedTemplateId was not found on host '$selectedNode'. Each participating host must have its own template; templates cannot be cloned across hosts on local storage."
-        if ($useUnifi -and $null -ne $macAddress) {
-            Remove-UnifiClient -macAddress $macAddress.MacAddress
-        }
-        return;
     }
 
     # Select the best storage pool on the selected node.
@@ -302,57 +300,64 @@ function New-PxRke2ClusterNode {
 
     $startupSchedule = Get-Rke2NodeStartupSchedule -clusterTier $clusterInfo.ClusterTier -nodeType $nodeType
 
-    $success = Copy-PxVmTemplate -pxNode $selectedNode -vmId ([int]$selectedTemplateId) -name $machineName -vmDescription "RKE2 Node for $clusterName" -newIdMin $clusterInfo.MinVmId -newIdMax $clusterInfo.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -order $startupSchedule.Order -upDelay $startupSchedule.UpDelay -vmStorage $selectedStorage -bwlimit $bwlimit
-
-    if (-not $success) {
-        Write-Error "Could not copy VM Template for $machineName"
-        if ($useUnifi) {
-            if ($null -ne $macAddress) {
+    # Reserve a VM ID in the cluster's configured range (same allocation logic Copy-PxVmTemplate used).
+    $ticket = Invoke-ProxmoxLogin
+    $newVmId = [int]$clusterInfo.MinVmId
+    $idCheck = Get-PveClusterNextid -PveTicket $ticket -VmId $newVmId
+    while (-not $idCheck.IsSuccessStatusCode) {
+        $newVmId++
+        if ($newVmId -gt [int]$clusterInfo.MaxVmId) {
+            Write-Error "No available VM IDs in the range $($clusterInfo.MinVmId) to $($clusterInfo.MaxVmId)."
+            if ($useUnifi -and $null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
+            return;
         }
-        return;
+        $idCheck = Get-PveClusterNextid -PveTicket $ticket -VmId $newVmId
     }
 
-    $newVm = Get-PxVmByName $machineName
-    if ($null -eq $newVm) {
-        Write-Error "Could not locate VM $machineName after clone."
-        if ($useUnifi -and $null -ne $macAddress) {
-            Remove-UnifiClient -macAddress $macAddress.MacAddress
-        }
-        return;
-    }
+    $proxmoxSettings = Get-ProxmoxSettings
+    $pxCredParts = $proxmoxSettings.apiToken -split "=", 2
+    $pxUser = $pxCredParts[0]
+    $pxToken = if ($pxCredParts.Count -gt 1) { $pxCredParts[1] } else { "" }
+    $pxClusterAddress = ($proxmoxSettings.hostsAndPorts -split ",")[0] -replace ":\d+$", ""
 
-    $secretContent = Get-Content -Raw -Path ".\templates\proxmox\rke-quick\secrets-template.pkrvars.hcl"
-    $secretContent = $secretContent -replace "{SSH_HOST_IP}", $macAddress.IPAddress
-    $secretContent = $secretContent -replace "{username}", $rkeSettings.baseVmUsername
-    $secretContent = $secretContent -replace "{password}", $rkeSettings.baseVmPassword
-
-    # Create Secrets File
-    $secretsFile = ".\templates\proxmox\rke-quick\secrets.pkrvars.hcl"
-    Set-Content -Path $secretsFile -Value $secretContent
-
-    $rke2Settings = Get-PxRke2Settings
     if ($nodeType -ne "first-server") {
-        if (-not (Test-Path "$($rke2Settings.clusterStorage)/$clusterName/node-token")) {
+        if (-not (Test-Path "$($rkeSettings.clusterStorage)/$clusterName/node-token")) {
             Write-Error "Could not find server token."
-            return;    
+            if ($useUnifi -and $null -ne $macAddress) {
+                Remove-UnifiClient -macAddress $macAddress.MacAddress
+            }
+            return;
         }
-        $existingClusterToken = (Get-Content -Raw "$($rke2Settings.clusterStorage)/$clusterName/node-token")
+        $existingClusterToken = (Get-Content -Raw "$($rkeSettings.clusterStorage)/$clusterName/node-token")
     }
-    $packerTemplate = ".\templates\proxmox\rke-quick\null.pkr.hcl"
-    #$httpFolder = ".\templates\proxmox\rke-quick\http\"
-    
+    $packerTemplate = ".\templates\proxmox\rke-node\rke-node.pkr.hcl"
+
     if ($nodeType -eq "server" -or $nodeType -eq "first-server") {
         New-Rke2ServerConfig -machineName $machineName -clusterName $clusterName -dnsDomain $dnsDomain -existingClusterToken $existingClusterToken
-        $packerVariables = ".\templates\proxmox\rke-quick\server.pkrvars.hcl"
+        $packerVariables = ".\templates\proxmox\rke-node\server.pkrvars.hcl"
     }
     else {
         New-Rke2AgentConfig -machineName $machineName -clusterName $clusterName -dnsDomain $dnsDomain -existingClusterToken $existingClusterToken
-        $packerVariables = ".\templates\proxmox\rke-quick\agent.pkrvars.hcl"
-    }  
+        $packerVariables = ".\templates\proxmox\rke-node\agent.pkrvars.hcl"
+    }
 
-    $secretVariableFile = ".\templates\proxmox\rke-quick\secrets.pkrvars.hcl"
+    # Build the per-node autoinstall http folder. There's no later clone-time cloud-init pass
+    # to set hostname/credentials anymore, so bake them into user-data for this build.
+    $cryptedPass = (Write-Output "$($rkeSettings.baseVmPassword)" | openssl passwd -6 -salt "FFFDFSDFSDF" -stdin)
+    $httpBuildFolder = "packerhttp"
+    if (Test-Path $httpBuildFolder) {
+        Remove-Item -Force -Recurse $httpBuildFolder
+    }
+    New-Item -ItemType Directory -Path $httpBuildFolder | Out-Null
+    Copy-Item -Recurse ".\templates\proxmox\rke-node\http\*" $httpBuildFolder
+
+    $userDataContent = Get-Content "$httpBuildFolder\user-data"
+    $userDataContent = $userDataContent -replace "{{username}}", "$($rkeSettings.baseVmUsername)"
+    $userDataContent = $userDataContent -replace "{{crypted_password}}", "$cryptedPass"
+    $userDataContent = $userDataContent -replace "{{hostname}}", "$machineName"
+    $userDataContent | Set-Content "$httpBuildFolder\user-data"
 
     # Build RKE2 version arguments
     $rke2VersionArg = ""
@@ -367,7 +372,13 @@ function New-PxRke2ClusterNode {
         Write-Host "Using RKE2 channel: $rke2Channel" -ForegroundColor Cyan
     }
 
-    $extraPackerArguments = "$rke2VersionArg $rke2ChannelArg";
+    $nodeArgs = "-var `"vm_id=$newVmId`" -var `"vm_name=$machineName`" -var `"mac_address=$($macAddress.MacAddress)`" " +
+                "-var `"px_node=$selectedNode`" -var `"storage_pool=$selectedStorage`" -var `"cpus=$($vmSettings.cores)`" " +
+                "-var `"memory=$($vmSettings.memory)`" -var `"px_user=$pxUser`" -var `"px_token=$pxToken`" " +
+                "-var `"px_cluster_address=$pxClusterAddress`" -var `"username=$($rkeSettings.baseVmUsername)`" -var `"password=$($rkeSettings.baseVmPassword)`" " +
+                "-var `"http=$httpBuildFolder`""
+
+    $extraPackerArguments = "$rke2VersionArg $rke2ChannelArg $nodeArgs";
 
     Write-Host "Building $machineName"
     $onError = "-on-error=$packerErrorAction"
@@ -379,22 +390,11 @@ function New-PxRke2ClusterNode {
         $extraVarFileArgument = "-var-file `"$packerVariables`""
     }
 
-    $qemuAgentReady = Wait-QemuAgent -vmId $newVm.vmid -pxNode $newVm.node
-    if (-not $qemuAgentReady) {
-        Write-Error "QEMU agent did not become ready on $machineName. Aborting build."
-        Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
-        if ($useUnifi -and $null -ne $macAddress) {
-            Remove-UnifiClient -macAddress $macAddress.MacAddress
-        }
-        return;
-    }
-
     Write-Host "=== Starting Packer Build ===" -ForegroundColor Cyan
     Invoke-Expression "packer init `"$packerTemplate`"" | Out-Host
 
-    # Capture Packer output for error analysis
-    $packerOutput = Invoke-Expression "packer build $onError -var-file `"$secretVariableFile`" $extraVarFileArgument $httpArgument $ExtraPackerArguments `"$packerTemplate`"" 2>&1
-    $packerOutput | Out-Host
+    # Stream Packer output live while also capturing it for error analysis below
+    Invoke-Expression "packer build $onError $extraVarFileArgument $ExtraPackerArguments `"$packerTemplate`"" 2>&1 | Tee-Object -Variable packerOutput | Out-Host
 
     $success = ($global:LASTEXITCODE -eq 0)
 
@@ -429,8 +429,31 @@ function New-PxRke2ClusterNode {
         Write-Host "`nFor detailed logs, check the Packer output above`n" -ForegroundColor Yellow
     }
 
+    # The VM didn't exist before this build (rke-node creates it from ISO), so it can only be
+    # looked up now.
+    $newVm = Get-PxVmByName $machineName
+
     if ($success) {
-        Invoke-PxVmHardwareCleanup -vmId $newVm.vmid -pxNode $newVm.node -vmName $machineName
+        if ($null -ne $newVm) {
+            $startupString = "order=$($startupSchedule.Order)"
+            if ($startupSchedule.UpDelay -gt 0) {
+                $startupString += ",up=$($startupSchedule.UpDelay)"
+            }
+            Set-PveNodesQemuConfig -PveTicket $ticket -Node $newVm.node -VmId $newVm.vmid -Onboot $true -Startup "$startupString" | Out-Null
+
+            Invoke-PxVmHardwareCleanup -vmId $newVm.vmid -pxNode $newVm.node -vmName $machineName
+
+            # Invoke-PxVmHardwareCleanup was the last Proxmox-driven power cycle in this flow, so
+            # rke2 (and its image pulls) can start now. The first server already runs from the build.
+            if ($nodeType -ne "first-server") {
+                $rke2Started = Start-Rke2OnNode -vmId $newVm.vmid -pxNode $newVm.node -nodeType $nodeType
+                if (-not $rke2Started) {
+                    Write-Error "rke2 was not started on $machineName; start it manually (systemctl enable --now rke2-$(if ($nodeType -eq 'server') { 'server' } else { 'agent' }))."
+                }
+            }
+
+            Complete-Rke2NodeProvisioning -MachineName $machineName -ClusterName $clusterName
+        }
 
         return @{
             success     = $true
@@ -440,7 +463,9 @@ function New-PxRke2ClusterNode {
         }
     }
     else {
-        Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
+        if ($null -ne $newVm) {
+            Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
+        }
         if ($useUnifi) {
             if ($null -ne $macAddress) {
                 Remove-UnifiClient -macAddress $macAddress.MacAddress
@@ -450,6 +475,87 @@ function New-PxRke2ClusterNode {
             success = $false
         }
     }
+}
+
+function Remove-EtcdMember {
+    <#
+    .SYNOPSIS
+    Explicitly remove a server node's etcd member, verifying the removal actually took effect.
+
+    .DESCRIPTION
+    kubectl delete node does not reliably remove the corresponding etcd member - a node that
+    disappears from Kubernetes can still leave a dead entry in etcd's own membership list,
+    which silently degrades quorum math on every future election, since Test-EtcdClusterHealth
+    only checks Kubernetes Node/Ready status and never queries etcd directly. This looks up the
+    member by name (etcd names members "<node-name>-<suffix>"), calls member remove via etcdctl
+    from a surviving etcd pod, and confirms the member count actually dropped afterward.
+
+    .PARAMETER ClusterName
+    The cluster name
+
+    .PARAMETER MachineName
+    The node being removed. Must currently (or formerly) be a control-plane/etcd node.
+
+    .EXAMPLE
+    PS> Remove-EtcdMember -ClusterName "production" -MachineName "gk-production-srv-09b"
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ClusterName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$MachineName
+    )
+
+    $rke2Settings = Get-PxRke2Settings
+    $kubeconfig = "$($rke2Settings.clusterStorage)/$ClusterName/remote.yaml"
+    $etcdTlsArgs = "--endpoints=https://127.0.0.1:2379 --cacert=/var/lib/rancher/rke2/server/tls/etcd/server-ca.crt --cert=/var/lib/rancher/rke2/server/tls/etcd/server-client.crt --key=/var/lib/rancher/rke2/server/tls/etcd/server-client.key"
+
+    # Find a surviving etcd pod to run etcdctl from - can't use the one being removed.
+    $etcdPods = (Invoke-K8CommandJson "get pods -n kube-system -l component=etcd" -clusterName $ClusterName).items |
+        Where-Object { $_.metadata.name -ne "etcd-$MachineName" -and $_.status.phase -eq "Running" }
+
+    if (-not $etcdPods -or $etcdPods.Count -eq 0) {
+        Write-Error "No surviving etcd pod found to query membership from. Cannot verify etcd member removal for $MachineName."
+        return $false
+    }
+    $etcdPod = $etcdPods[0].metadata.name
+
+    # Use table output and parse it directly - etcd member IDs are 64-bit and can lose precision
+    # if round-tripped through ConvertFrom-Json (large uint64s can land outside safe double range).
+    function Get-EtcdMemberTable {
+        $raw = Invoke-Expression "kubectl --kubeconfig `"$kubeconfig`" exec $etcdPod -n kube-system -c etcd -- etcdctl member list -w table $etcdTlsArgs" 2>&1
+        $rows = $raw | Where-Object { $_ -match '^\|\s*([0-9a-f]+)\s*\|\s*\S+\s*\|\s*(\S+)\s*\|' }
+        return $rows | ForEach-Object {
+            if ($_ -match '^\|\s*([0-9a-f]+)\s*\|\s*(\S+)\s*\|\s*(\S+)\s*\|') {
+                [PSCustomObject]@{ Id = $matches[1]; Status = $matches[2]; Name = $matches[3] }
+            }
+        }
+    }
+
+    Write-Host "Looking up etcd member for $MachineName via $etcdPod..."
+    $beforeMembers = Get-EtcdMemberTable
+    $member = $beforeMembers | Where-Object { $_.Name -like "$MachineName-*" -or $_.Name -eq $MachineName }
+
+    if ($null -eq $member) {
+        Write-Warning "No etcd member found matching $MachineName - it may have already been removed, or never joined etcd. Skipping removal."
+        return $true
+    }
+
+    Write-Host "Found etcd member: $($member.Name) (ID: $($member.Id)). Removing..."
+    Invoke-Expression "kubectl --kubeconfig `"$kubeconfig`" exec $etcdPod -n kube-system -c etcd -- etcdctl member remove $($member.Id) $etcdTlsArgs" | Out-Host
+
+    Start-Sleep -Seconds 5
+    $afterMembers = Get-EtcdMemberTable
+    $stillPresent = $afterMembers | Where-Object { $_.Id -eq $member.Id }
+
+    if ($null -ne $stillPresent) {
+        Write-Error "Etcd member $($member.Name) (ID: $($member.Id)) still present after removal attempt!"
+        return $false
+    }
+
+    Write-Host "Confirmed etcd member $($member.Name) removed. Members: $($beforeMembers.Count) -> $($afterMembers.Count)"
+    return $true
 }
 
 function Remove-NodeFromPxRke2Cluster {
@@ -512,6 +618,15 @@ function Remove-NodeFromPxRke2Cluster {
         return;
     }
 
+    # Determine server/agent role up front - labels are gone once the node is deleted below,
+    # but we need this after the delete to know whether an etcd member removal is required.
+    $existingNode = (Invoke-K8CommandJson "get nodes" -clusterName $clusterName).items |
+        Where-Object { $_.metadata.name -eq $machineName }
+    $isServer = $null -ne $existingNode -and (
+        $existingNode.metadata.labels."node-role.kubernetes.io/control-plane" -eq "true" -or
+        $existingNode.metadata.labels."node-role.kubernetes.io/master" -eq "true"
+    )
+
     # Drain node if not skipped
     if (-not $SkipDrain) {
         Write-Host "Draining node: $machineName"
@@ -569,17 +684,24 @@ function Remove-NodeFromPxRke2Cluster {
     if ($useUnifi) {
         Write-Host "Updating cluster DNS records..."
         try {
-            $clusterDns = Get-ClusterDns -clusterName $clusterName
+            $ipAddress = $existingNode.status.addresses | Where-Object { $_.type -eq "InternalIP" } | Select-Object -First 1
 
-            $nodeInfo = Invoke-K8CommandJson "get nodes" -clusterName $clusterName
-            $ipAddress = $nodeInfo.items | Where-Object {$_.metadata.name -eq "$machineName" } | ForEach-Object { $_.status.addresses } | Where-Object { $_.type -eq "InternalIP" }
+            if ($null -eq $ipAddress -or [string]::IsNullOrWhiteSpace($ipAddress.address)) {
+                Write-Warning "Could not determine the IP of '$machineName'; stale DNS records will be removed by Sync-ClusterDns after the node is deleted."
+            }
+            else {
+                $clusterDns = Get-ClusterDns -clusterName $clusterName
+                if ($null -eq $clusterDns -or $clusterDns -eq $false) {
+                    throw "Could not retrieve cluster DNS record for '$clusterName'"
+                }
 
-            # Remove the IP from the control plane and traffic pools
-            $clusterDns.controlPlane = @($clusterDns.controlPlane | Where-Object { $_.ipAddress -ne $ipAddress.address })
-            $clusterDns.traffic = @($clusterDns.traffic | Where-Object { $_.ipAddress -ne $ipAddress.address })
+                # Remove the IP from the control plane and traffic pools
+                $clusterDns.controlPlane = @($clusterDns.controlPlane | Where-Object { $_.ipAddress -ne $ipAddress.address })
+                $clusterDns.traffic = @($clusterDns.traffic | Where-Object { $_.ipAddress -ne $ipAddress.address })
 
-            $clusterDns = Update-ClusterDns $clusterDns
-            Write-Host "DNS records updated successfully."
+                $clusterDns = Update-ClusterDns $clusterDns
+                Write-Host "Removed $($ipAddress.address) from cluster DNS records."
+            }
         }
         catch {
             Write-Warning "Failed to update DNS records: $_"
@@ -597,11 +719,143 @@ function Remove-NodeFromPxRke2Cluster {
         Write-Warning "Failed to delete node from Kubernetes: $_"
     }
 
+    if ($useUnifi) {
+        try {
+            $null = Sync-ClusterDns -clusterName $clusterName
+        }
+        catch {
+            Write-Warning "Failed to sync cluster DNS records for '$clusterName': $_"
+        }
+    }
+
+    # For server nodes, explicitly remove the etcd member and verify it actually dropped.
+    # kubectl delete node alone does not reliably clear etcd's own membership list - a stale
+    # member left behind here silently degrades quorum math on every future election, and
+    # once the VM is destroyed below there's no way back to clean it up from that peer.
+    if ($isServer) {
+        Write-Host "Node is a server - removing its etcd member before destroying the VM..."
+        $etcdRemoved = Remove-EtcdMember -ClusterName $clusterName -MachineName $machineName
+        if (-not $etcdRemoved) {
+            Write-Error "Failed to verify etcd member removal for $machineName. Leaving the VM in place so this can be retried/investigated - it was NOT destroyed." -ErrorAction Continue
+            return
+        }
+    }
+
     # Remove VM from Proxmox and Unifi
     Write-Host "Removing VM and cleaning up resources..."
     Remove-PxVm -machinename $machineName -useUnifi $useUnifi
 
     Write-Host "Node removal completed: $machineName"
+}
+
+function Get-Rke2ClusterNames {
+    <#
+    .SYNOPSIS
+    List the clusters that have a kubeconfig in cluster storage.
+
+    .EXAMPLE
+    PS> Get-Rke2ClusterNames
+    #>
+    $rke2Settings = Get-PxRke2Settings
+    return @(Get-ChildItem -Path $rke2Settings.clusterStorage -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "remote.yaml") } |
+        ForEach-Object { $_.Name })
+}
+
+function Sync-ClusterDns {
+    <#
+    .SYNOPSIS
+    Remove stale IPs from a cluster's cp-/tfx- DNS pools.
+
+    .DESCRIPTION
+    Compares the cluster's control plane and traffic DNS records with the InternalIP of its current
+    Kubernetes nodes. A control plane record is stale unless its IP belongs to a current server node;
+    a traffic record is stale unless its IP belongs to a current agent node. Stale records are removed;
+    records are never added. Nothing is changed if the node list cannot be retrieved, or if a removal
+    would empty a pool.
+
+    .PARAMETER clusterName
+    The cluster whose DNS pools are checked
+
+    .PARAMETER dnsZone
+    Optional DNS zone of the cluster record
+
+    .EXAMPLE
+    PS> Sync-ClusterDns -clusterName "production" -WhatIf
+
+    .EXAMPLE
+    PS> Get-Rke2ClusterNames | ForEach-Object { Sync-ClusterDns -clusterName $_ }
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$clusterName,
+
+        [string]$dnsZone
+    )
+
+    $nodes = @((Invoke-K8CommandJson "get nodes" -clusterName $clusterName).items)
+    if ($nodes.Count -eq 0 -or $null -eq $nodes[0]) {
+        Write-Warning "Could not list nodes for '$clusterName'; skipping DNS sync."
+        return $null
+    }
+
+    $serverIps = @()
+    $agentIps = @()
+    foreach ($node in $nodes) {
+        $ip = ($node.status.addresses | Where-Object { $_.type -eq "InternalIP" } | Select-Object -First 1).address
+        if ([string]::IsNullOrWhiteSpace($ip)) {
+            continue
+        }
+        $labels = $node.metadata.labels
+        if ($labels."node-role.kubernetes.io/control-plane" -eq "true" -or $labels."node-role.kubernetes.io/master" -eq "true") {
+            $serverIps += $ip
+        }
+        else {
+            $agentIps += $ip
+        }
+    }
+
+    $clusterDns = Get-ClusterDns -clusterName $clusterName -dnsZone $dnsZone
+    if ($null -eq $clusterDns -or $clusterDns -eq $false) {
+        Write-Warning "Could not retrieve cluster DNS record for '$clusterName'; skipping DNS sync."
+        return $null
+    }
+
+    $keepControlPlane = @($clusterDns.controlPlane | Where-Object { $serverIps -contains $_.ipAddress })
+    $keepTraffic = @($clusterDns.traffic | Where-Object { $agentIps -contains $_.ipAddress })
+
+    $result = [PSCustomObject]@{
+        ClusterName       = $clusterName
+        StaleControlPlane = @($clusterDns.controlPlane | Where-Object { $serverIps -notcontains $_.ipAddress } | ForEach-Object { $_.ipAddress })
+        StaleTraffic      = @($clusterDns.traffic | Where-Object { $agentIps -notcontains $_.ipAddress } | ForEach-Object { $_.ipAddress })
+        Updated           = $false
+    }
+
+    if ($result.StaleControlPlane.Count -gt 0 -and $keepControlPlane.Count -eq 0) {
+        Write-Warning "Refusing to empty the control plane DNS pool for '$clusterName' (stale: $($result.StaleControlPlane -join ', '))."
+        $keepControlPlane = @($clusterDns.controlPlane)
+        $result.StaleControlPlane = @()
+    }
+    if ($result.StaleTraffic.Count -gt 0 -and $keepTraffic.Count -eq 0) {
+        Write-Warning "Refusing to empty the traffic DNS pool for '$clusterName' (stale: $($result.StaleTraffic -join ', '))."
+        $keepTraffic = @($clusterDns.traffic)
+        $result.StaleTraffic = @()
+    }
+
+    if ($result.StaleControlPlane.Count -eq 0 -and $result.StaleTraffic.Count -eq 0) {
+        return $result
+    }
+
+    $description = "Remove stale IPs (cp: $($result.StaleControlPlane -join ', '); tfx: $($result.StaleTraffic -join ', '))"
+    Write-Warning "Stale DNS records for '$clusterName': $description"
+    if ($PSCmdlet.ShouldProcess("cluster DNS '$clusterName'", $description)) {
+        $clusterDns.controlPlane = $keepControlPlane
+        $clusterDns.traffic = $keepTraffic
+        $null = Update-ClusterDns $clusterDns
+        $result.Updated = $true
+    }
+    return $result
 }
 
 function Get-PodsOnNode {
@@ -932,12 +1186,17 @@ function New-Rke2AgentConfig {
         $serverUrl = "cp-$($clusterName)"
     }
     
-    $agentConfig = convertfrom-yaml (get-content .\templates\proxmox\rke-quick\configuration\agent-config.yaml -Raw)
+    $agentConfig = convertfrom-yaml (get-content .\templates\proxmox\rke-node\configuration\agent-config.yaml -Raw)
     $agentConfig."node-name" = $machineName
     $agentConfig."server" = "https://$($serverUrl):9345"
     $agentConfig."token" = "$existingClusterToken"
+    # Keeps the node unschedulable until Complete-Rke2NodeProvisioning removes it, so DaemonSet
+    # pods can't start pulling images while Proxmox is still power-cycling this VM for hardware
+    # cleanup (see Invoke-PxVmHardwareCleanup) - an interrupted pull mid-cycle can corrupt
+    # containerd's local image/snapshot state on that node.
+    $agentConfig."node-taint" = @("$Rke2ProvisioningTaint")
 
-    (ConvertTo-Yaml $agentConfig) | Set-Content -Path .\templates\proxmox\rke-quick\files\agent-config.yaml
+    (ConvertTo-Yaml $agentConfig) | Set-Content -Path .\templates\proxmox\rke-node\files\agent-config.yaml
 }
 
 function New-Rke2ServerConfig {
@@ -976,7 +1235,7 @@ function New-Rke2ServerConfig {
         $serverUrl = "cp-$($clusterName)"
     }
 
-    $serverConfig = convertfrom-yaml (get-content .\templates\proxmox\rke-quick\configuration\server-config.yaml -Raw)
+    $serverConfig = convertfrom-yaml (get-content .\templates\proxmox\rke-node\configuration\server-config.yaml -Raw)
     $serverConfig."node-name" = $machineName
     $serverConfig."tls-san" = @()
     $serverConfig."tls-san" += "cp-$clusterName"
@@ -987,8 +1246,9 @@ function New-Rke2ServerConfig {
         $serverConfig."token" = $existingClusterToken;
         $serverConfig."server" = "https://$($serverUrl):9345"
     }
-    $serverConfig."node-taint" = @("CriticalAddonsOnly=true:NoExecute")
-    (ConvertTo-Yaml $serverConfig) | Set-Content -Path .\templates\proxmox\rke-quick\files\server-config.yaml
+    # See $script:Rke2ProvisioningTaint definition for why this is added here too.
+    $serverConfig."node-taint" = @("CriticalAddonsOnly=true:NoExecute", "$Rke2ProvisioningTaint")
+    (ConvertTo-Yaml $serverConfig) | Set-Content -Path .\templates\proxmox\rke-node\files\server-config.yaml
 }
 
 function Get-ClusterInfo {
@@ -1220,6 +1480,36 @@ function Get-Rke2NodesToCycle {
     }
 
     return $result
+}
+
+function Get-Rke2NodeCurrentProxmoxHost {
+    <#
+    .SYNOPSIS
+    Look up the Proxmox host a given RKE2 node VM currently lives on.
+
+    .DESCRIPTION
+    Used to pin a replacement node to the same Proxmox host as the node it is replacing,
+    preserving distribution across hosts during cycling/replacement instead of letting
+    capacity-based balancing place it elsewhere. Returns an empty string (rather than
+    throwing) if the VM can't be found, so callers can fall back to normal balancing.
+
+    .PARAMETER MachineName
+    The RKE2 node / Proxmox VM name to look up.
+
+    .EXAMPLE
+    PS> Get-Rke2NodeCurrentProxmoxHost -MachineName "gk-test-srv-01a"
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$MachineName
+    )
+
+    $vm = Get-PxVmByName -vmName $MachineName
+    if ($null -eq $vm) {
+        Write-Warning "Could not locate Proxmox VM for '$MachineName' - falling back to capacity-balanced placement for its replacement."
+        return ""
+    }
+    return $vm.node
 }
 
 Function Get-Rke2NodeMachineName {
@@ -1754,6 +2044,86 @@ function Wait-K8NodeReady {
     Write-Host "timeout"
     Write-Error "Node $NodeName did not become ready within $TimeoutSeconds seconds"
     return $false
+}
+
+function Start-Rke2OnNode {
+    <#
+    .SYNOPSIS
+    Enable and start rke2 on a freshly built node through the QEMU guest agent.
+
+    .DESCRIPTION
+    The install scripts leave rke2-agent (and rke2-server on joining servers) disabled so nothing
+    pulls images during the build's forced power cycles. Call this once after
+    Invoke-PxVmHardwareCleanup. Returns $true when the service was enabled and started.
+
+    .PARAMETER nodeType
+    "agent" or "server" (a joining server). Not used for the first server.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$vmId,
+        [Parameter(Mandatory = $true)]
+        [string]$pxNode,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet("agent", "server")]
+        [string]$nodeType
+    )
+
+    $service = "rke2-$nodeType.service"
+
+    if (-not (Wait-QemuAgent -vmId $vmId -pxNode $pxNode)) {
+        return $false
+    }
+
+    Write-Host "Enabling and starting $service on VM $vmId..."
+    $result = Invoke-PxVmGuestCommand -vmId $vmId -pxNode $pxNode -command @("systemctl", "enable", "--now", $service) -timeoutSeconds 600
+    if ($null -eq $result -or $result.ExitCode -ne 0) {
+        Write-Error "Failed to start ${service}: $($result.Stderr)"
+        return $false
+    }
+    return $true
+}
+
+function Complete-Rke2NodeProvisioning {
+    <#
+    .SYNOPSIS
+    Remove the provisioning-time scheduling taint from a freshly built node.
+
+    .DESCRIPTION
+    New-Rke2AgentConfig/New-Rke2ServerConfig apply $script:Rke2ProvisioningTaint so the node
+    joins the cluster unschedulable, keeping DaemonSet pods (and their image pulls) off it while
+    Invoke-PxVmHardwareCleanup is still power-cycling the VM to detach install media. Once that
+    cleanup is done, this is the signal that it's safe to let real workloads land - call it
+    exactly once, right after Invoke-PxVmHardwareCleanup returns.
+
+    Waits for the node to be Ready before untainting, since kubectl taint fails if the node
+    hasn't registered with the API server yet after the hardware-cleanup reboot.
+
+    .PARAMETER MachineName
+    The node name to untaint (matches the k8s Node object name).
+
+    .PARAMETER ClusterName
+    The cluster the node belongs to.
+
+    .EXAMPLE
+    PS> Complete-Rke2NodeProvisioning -MachineName "gk-internal-agt-0d9" -ClusterName "internal"
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$MachineName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ClusterName
+    )
+
+    if (-not (Wait-K8NodeReady -NodeName $MachineName -ClusterName $ClusterName)) {
+        Write-Error "Node $MachineName never became Ready; leaving provisioning taint in place. Remove it manually once the node is healthy: kubectl taint node $MachineName $($script:Rke2ProvisioningTaint)-"
+        return $false
+    }
+
+    Write-Host "Removing provisioning taint from $MachineName..."
+    Invoke-K8Command "taint node $MachineName $($script:Rke2ProvisioningTaint)-" -clusterName $ClusterName | Out-Host
+    return $true
 }
 
 function Wait-AllAgentsReady {
@@ -2977,13 +3347,18 @@ function Invoke-Rke2ServerCycling {
         for ($i = 0; $i -lt $oldServers.Count; $i++) {
             Write-Host "`nProvisioning server $($i + 1) of $($oldServers.Count)..." -ForegroundColor Cyan
 
+            # Preserve Proxmox host distribution: pin the replacement to whatever host the
+            # outgoing server currently lives on, instead of letting capacity balancing pick freely.
+            $targetNode = Get-Rke2NodeCurrentProxmoxHost -MachineName $oldServers[$i].Name
+
             Add-PxNodeToRke2Cluster `
                 -ClusterName $ClusterName `
                 -DnsDomain $DnsDomain `
                 -VmSize $VmSize `
                 -NodeType "server" `
                 -rke2Version $Rke2Version `
-                -rke2Channel $Rke2Channel
+                -rke2Channel $Rke2Channel `
+                -targetNode $targetNode
 
             $serversAdded++
 
@@ -2999,9 +3374,9 @@ function Invoke-Rke2ServerCycling {
 
             # Validate etcd cluster health
             Write-Host "Validating etcd cluster health..." -ForegroundColor Cyan
-            $etcdHealth = Test-EtcdClusterHealth -ClusterName $ClusterName
-            if (-not $etcdHealth.Healthy) {
-                throw "Etcd cluster unhealthy after adding server: $($etcdHealth.Error)"
+            $etcdHealthy = Test-EtcdClusterHealth -ClusterName $ClusterName
+            if (-not $etcdHealthy) {
+                throw "Etcd cluster unhealthy after adding server $($newServer.Name)"
             }
 
             # Delay before next provision (I/O throttling)
@@ -3035,9 +3410,9 @@ function Invoke-Rke2ServerCycling {
 
             # Validate cluster after removal
             Write-Host "Validating etcd cluster health after removal..." -ForegroundColor Cyan
-            $etcdHealth = Test-EtcdClusterHealth -ClusterName $ClusterName
-            if (-not $etcdHealth.Healthy) {
-                throw "Etcd cluster unhealthy after removing server: $($etcdHealth.Error)"
+            $etcdHealthy = Test-EtcdClusterHealth -ClusterName $ClusterName
+            if (-not $etcdHealthy) {
+                throw "Etcd cluster unhealthy after removing server $($server.Name)"
             }
 
             # Delay before next removal
@@ -3159,13 +3534,18 @@ function Invoke-Rke2AgentCycling {
         for ($i = 0; $i -lt $oldAgents.Count; $i++) {
             Write-Host "`nProvisioning agent $($i + 1) of $($oldAgents.Count)..." -ForegroundColor Cyan
 
+            # Preserve Proxmox host distribution: pin the replacement to whatever host the
+            # outgoing agent currently lives on, instead of letting capacity balancing pick freely.
+            $targetNode = Get-Rke2NodeCurrentProxmoxHost -MachineName $oldAgents[$i].Name
+
             Add-PxNodeToRke2Cluster `
                 -ClusterName $ClusterName `
                 -DnsDomain $DnsDomain `
                 -VmSize $VmSize `
                 -NodeType "agent" `
                 -rke2Version $Rke2Version `
-                -rke2Channel $Rke2Channel
+                -rke2Channel $Rke2Channel `
+                -targetNode $targetNode
 
             $agentsAdded++
 
@@ -3275,9 +3655,9 @@ function Invoke-Rke2AgentCycling {
 
             # Post-removal validation
             Write-Host "Validating cluster health..." -ForegroundColor Cyan
-            $clusterHealth = Test-ClusterHealth -ClusterName $ClusterName
-            if (-not $clusterHealth.Healthy) {
-                Write-Warning "Cluster health check has warnings: $($clusterHealth.Error)"
+            $clusterHealthy = Test-ClusterHealth -ClusterName $ClusterName
+            if (-not $clusterHealthy) {
+                Write-Warning "Cluster health check has warnings after removing $($agent.Name)"
             }
 
             # Delay before next agent
@@ -3306,6 +3686,237 @@ function Invoke-Rke2AgentCycling {
             AgentsAdded = $agentsAdded
             AgentsRemoved = $agentsRemoved
             Error = $_.Exception.Message
+        }
+    }
+}
+
+function Invoke-Rke2NodeReplacement {
+    <#
+    .SYNOPSIS
+    Replace a single named RKE2 node on demand, preserving its Proxmox host placement.
+
+    .DESCRIPTION
+    Mirrors the manual add -> verify -> cordon/drain/remove workflow: looks up the outgoing
+    node's role and current Proxmox host, provisions a replacement pinned to that same host,
+    and validates the replacement is Ready in Kubernetes with the expected IP address (and,
+    for servers, that etcd is healthy and quorum is intact) BEFORE touching the old node.
+    The old node is only cordoned/drained/removed after those checks pass.
+
+    Unlike Invoke-Rke2ServerCycling / Invoke-Rke2AgentCycling (which cycle every node past an
+    age threshold in one run), this replaces exactly one named node - useful for an ad hoc
+    swap (bad hardware host, one-off rebuild) rather than routine aged-node cycling.
+
+    .PARAMETER ClusterName
+    Name of the RKE2 cluster
+
+    .PARAMETER DnsDomain
+    DNS domain for nodes
+
+    .PARAMETER MachineName
+    The existing node to replace. Must currently be a member of the cluster.
+
+    .PARAMETER VmSize
+    VM size for the replacement. Defaults to "med" for servers / "large" for agents
+    (matching Invoke-Rke2ServerCycling / Invoke-Rke2AgentCycling defaults).
+
+    .PARAMETER Rke2Version
+    Specific RKE2 version to install (e.g., "v1.28.5+rke2r1"). If specified, takes precedence over Rke2Channel.
+
+    .PARAMETER Rke2Channel
+    RKE2 channel to use (stable, latest, testing, or specific minor like v1.28). Defaults to "stable".
+
+    .PARAMETER PreserveHost
+    Default $true. Pin the replacement to the Proxmox host MachineName currently resides on
+    (via Get-Rke2NodeCurrentProxmoxHost), instead of letting capacity-based balancing pick freely.
+
+    .PARAMETER ReadyTimeoutSeconds
+    Max time to wait for the replacement to reach Ready. Defaults to 1200s for servers / 600s for agents.
+
+    .PARAMETER DrainTimeoutMinutes
+    Max time to wait for the old node to drain. Defaults to 15 minutes for servers / 30 for agents.
+
+    .EXAMPLE
+    PS> Invoke-Rke2NodeReplacement -ClusterName "prod" -DnsDomain "domain.local" -MachineName "prod-agt-003"
+
+    .EXAMPLE
+    PS> Invoke-Rke2NodeReplacement -ClusterName "prod" -DnsDomain "domain.local" -MachineName "prod-srv-001" -PreserveHost $false
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ClusterName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DnsDomain,
+
+        [Parameter(Mandatory = $true)]
+        [string]$MachineName,
+
+        [string]$VmSize = "",
+
+        [string]$Rke2Version = "",
+
+        [string]$Rke2Channel = "stable",
+
+        [bool]$PreserveHost = $true,
+
+        [int]$ReadyTimeoutSeconds = 0,
+
+        [int]$DrainTimeoutMinutes = 0
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    Write-Host "========================================" -ForegroundColor Cyan
+    Write-Host "Node Replacement: $MachineName" -ForegroundColor Cyan
+    Write-Host "========================================" -ForegroundColor Cyan
+
+    try {
+        $existingNode = (Invoke-K8CommandJson "get nodes" -clusterName $ClusterName).items |
+            Where-Object { $_.metadata.name -eq $MachineName }
+
+        if ($null -eq $existingNode) {
+            Write-Error "Node '$MachineName' not found in cluster '$ClusterName'." -ErrorAction Continue
+            return @{ Success = $false; Error = "Node not found" }
+        }
+
+        $isServer = ($existingNode.metadata.labels."node-role.kubernetes.io/control-plane" -eq "true" -or
+                     $existingNode.metadata.labels."node-role.kubernetes.io/master" -eq "true")
+        $nodeType = if ($isServer) { "server" } else { "agent" }
+
+        if ([string]::IsNullOrWhiteSpace($VmSize)) {
+            $VmSize = if ($isServer) { "med" } else { "large" }
+        }
+        if ($ReadyTimeoutSeconds -le 0) {
+            $ReadyTimeoutSeconds = if ($isServer) { 1200 } else { 600 }
+        }
+        if ($DrainTimeoutMinutes -le 0) {
+            $DrainTimeoutMinutes = if ($isServer) { 15 } else { 30 }
+        }
+
+        Write-Host "Outgoing node is a $nodeType" -ForegroundColor Yellow
+
+        $targetNode = ""
+        if ($PreserveHost) {
+            $targetNode = Get-Rke2NodeCurrentProxmoxHost -MachineName $MachineName
+            if (-not [string]::IsNullOrWhiteSpace($targetNode)) {
+                Write-Host "Preserving host placement: replacement will be provisioned on '$targetNode' (same as $MachineName)" -ForegroundColor Yellow
+            }
+        }
+
+        # Quorum guard: adding a server always keeps or grows the count, but confirm up front
+        # that removal will still be possible afterward.
+        if ($isServer) {
+            $serverCount = ((Invoke-K8CommandJson "get nodes" -clusterName $ClusterName).items | Where-Object {
+                $_.metadata.labels."node-role.kubernetes.io/control-plane" -eq "true" -or
+                $_.metadata.labels."node-role.kubernetes.io/master" -eq "true"
+            }).Count
+            if ($serverCount -le 3) {
+                Write-Warning "Only $serverCount server(s) currently present. The replacement will be added, but $MachineName will be left in place if removing it would drop below the 3-server quorum minimum."
+            }
+        }
+
+        # Step 1: Provision the replacement
+        Write-Host "`n=== Provisioning replacement for $MachineName ===" -ForegroundColor Green
+        $nodeDetail = Add-PxNodeToRke2Cluster `
+            -ClusterName $ClusterName `
+            -DnsDomain $DnsDomain `
+            -VmSize $VmSize `
+            -NodeType $nodeType `
+            -rke2Version $Rke2Version `
+            -rke2Channel $Rke2Channel `
+            -targetNode $targetNode
+
+        if ($null -eq $nodeDetail -or -not $nodeDetail.success) {
+            return @{ Success = $false; Error = "Failed to provision replacement node"; OldMachineName = $MachineName }
+        }
+
+        $newMachineName = $nodeDetail.machineName
+        Write-Host "New node: $newMachineName (expected IP $($nodeDetail.ipAddress))" -ForegroundColor Green
+
+        # Step 2: Validate the replacement is actually up before touching the old node
+        Write-Host "`n=== Validating replacement before removing $MachineName ===" -ForegroundColor Green
+        Write-Host "Waiting for $newMachineName to be Ready..." -ForegroundColor Cyan
+        $becameReady = Wait-K8NodeReady -NodeName $newMachineName -ClusterName $ClusterName -TimeoutSeconds $ReadyTimeoutSeconds
+        if (-not $becameReady) {
+            Write-Error "$newMachineName did not become Ready. Leaving $MachineName in place - it was NOT removed." -ErrorAction Continue
+            return @{ Success = $false; Error = "Replacement not ready"; NewMachineName = $newMachineName; OldMachineName = $MachineName }
+        }
+
+        $newNode = (Invoke-K8CommandJson "get nodes" -clusterName $ClusterName).items |
+            Where-Object { $_.metadata.name -eq $newMachineName }
+        $actualIp = ($newNode.status.addresses | Where-Object { $_.type -eq "InternalIP" } | Select-Object -First 1).address
+
+        if ([string]::IsNullOrWhiteSpace($actualIp) -or $actualIp -ne $nodeDetail.ipAddress) {
+            Write-Error "IP mismatch for $newMachineName - expected $($nodeDetail.ipAddress), Kubernetes reports '$actualIp'. Leaving $MachineName in place - it was NOT removed." -ErrorAction Continue
+            return @{ Success = $false; Error = "IP mismatch"; NewMachineName = $newMachineName; OldMachineName = $MachineName }
+        }
+        Write-Host "Confirmed $newMachineName is Ready with expected IP $actualIp" -ForegroundColor Green
+
+        if ($isServer) {
+            $etcdHealthy = Test-EtcdClusterHealth -ClusterName $ClusterName
+            if (-not $etcdHealthy) {
+                Write-Error "Etcd cluster unhealthy after adding $newMachineName. Leaving $MachineName in place - it was NOT removed." -ErrorAction Continue
+                return @{ Success = $false; Error = "Etcd unhealthy after add"; NewMachineName = $newMachineName; OldMachineName = $MachineName }
+            }
+        }
+        else {
+            $clusterHealthy = Test-ClusterHealth -ClusterName $ClusterName
+            if (-not $clusterHealthy) {
+                Write-Warning "Cluster health check has warnings after adding $newMachineName - continuing, but review before relying on the replacement."
+            }
+        }
+
+        # Re-check quorum immediately before removing a server (state may have changed since the earlier check)
+        if ($isServer) {
+            $serverCount = ((Invoke-K8CommandJson "get nodes" -clusterName $ClusterName).items | Where-Object {
+                $_.metadata.labels."node-role.kubernetes.io/control-plane" -eq "true" -or
+                $_.metadata.labels."node-role.kubernetes.io/master" -eq "true"
+            }).Count
+            if ($serverCount -le 3) {
+                Write-Warning "Cannot remove ${MachineName}: doing so would leave only $($serverCount - 1) server(s) (need at least 3 for quorum). Replacement $newMachineName has been added but $MachineName was left in place - remove it manually once quorum allows."
+                return @{
+                    Success        = $true
+                    Replaced       = $false
+                    NewMachineName = $newMachineName
+                    OldMachineName = $MachineName
+                    ProxmoxHost    = $targetNode
+                    Message        = "Added replacement but skipped removal to protect quorum"
+                }
+            }
+        }
+
+        # Step 3: Remove the old node
+        Write-Host "`n=== Removing old node $MachineName ===" -ForegroundColor Green
+        Remove-NodeFromPxRke2Cluster `
+            -MachineName $MachineName `
+            -ClusterName $ClusterName `
+            -MonitorDrain $true `
+            -DrainTimeoutMinutes $DrainTimeoutMinutes
+
+        $finalHealthy = if ($isServer) { Test-EtcdClusterHealth -ClusterName $ClusterName } else { Test-ClusterHealth -ClusterName $ClusterName }
+        if (-not $finalHealthy) {
+            Write-Warning "Cluster health check has warnings after removing $MachineName."
+        }
+
+        Write-Host "`n========================================" -ForegroundColor Green
+        Write-Host "Replacement Complete: $MachineName -> $newMachineName" -ForegroundColor Green
+        Write-Host "========================================" -ForegroundColor Green
+
+        return @{
+            Success        = $true
+            Replaced       = $true
+            NewMachineName = $newMachineName
+            OldMachineName = $MachineName
+            ProxmoxHost    = $targetNode
+        }
+    }
+    catch {
+        Write-Error "Node replacement failed: $_" -ErrorAction Continue
+        Write-Host $_.ScriptStackTrace
+
+        return @{
+            Success = $false
+            Error   = $_.Exception.Message
         }
     }
 }
