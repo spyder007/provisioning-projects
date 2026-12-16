@@ -16,3 +16,6 @@ downloaded_iso_path/**
 test-results/**
 
 .claude/**.local.json
+testResults.xml
+templates/proxmox/rke-quick/files/agent-config.yaml
+templates/proxmox/rke-quick/files/server-config.yaml
