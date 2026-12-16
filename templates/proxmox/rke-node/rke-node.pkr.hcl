@@ -132,7 +132,7 @@ variable "rke2_channel" {
 source "proxmox-iso" "rke2_node" {
   boot_command        = [ "<esc><wait>",
                           "c",
-                          "linux /casper/vmlinuz quiet autoinstall ip=dhcp multipath=off ds=nocloud-net\\;s=http://${var.runner_ip_address}:{{ .HTTPPort }}/", "<enter><wait3s>",
+                          "linux /casper/vmlinuz autoinstall ip=dhcp multipath=off ds=nocloud-net\\;s=http://${var.runner_ip_address}:{{ .HTTPPort }}/", "<enter><wait3s>",
                           "initrd /casper/initrd", "<enter><wait3s>","boot", "<enter>"]
   boot_wait           = "10s"
   disks {

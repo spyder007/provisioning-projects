@@ -6,7 +6,6 @@
     "DiskSizeGb": 120,
     "ClusterNodeStorage": "local-lvm",
     "ClusterNode": "pmxblack",
-    "BaseVmId": 98100,
     "MinVmId": 30000,
     "MaxVmId": 30100,
     "HostStoragePools": {

@@ -38,9 +38,9 @@ function Build-PXUbuntuTemplate {
         User account configuration including username, password, and SSH keys.
 
     .EXAMPLE
-        Copy-PXUbuntuTemplateAndProvision -TemplateName "ubuntu-20.04-template" -NewVMName "web-server-01" -VMID 101 -TargetNode "pve-node1"
-        
-        Creates a new VM from the Ubuntu template with the specified parameters.
+        Build-PXUbuntuTemplate -TemplateFile ".\templates\proxmox\ubuntu-base\ubuntu-2604-base.pkr.hcl" -HostHttpFolder ".\templates\proxmox\ubuntu-base\http" -SecretVariableFile ".\templates\proxmox\ubuntu-base\secrets.pkrvars.hcl"
+
+        Builds a new Ubuntu Proxmox template from ISO.
 
     .NOTES
         Requires Proxmox VE API access and appropriate permissions to create and modify virtual machines.
@@ -120,53 +120,39 @@ function Build-PXUbuntuTemplate {
     }  
 }
 
-function Copy-PXUbuntuTemplateAndProvision {
-    
+function New-PXBuildAgentFromIso {
+
     <#
         .SYNOPSIS
-        Create an Ubuntu Proxmox VM from a PX VM Template
+        Create an Ubuntu Proxmox build agent VM directly from ISO, no template clone
 
         .DESCRIPTION
-        Create an Ubuntu Proxmox VM from a PX VM Template.  This script does some specific work to translate passwords
-        that are specific to Ubuntu.
+        Builds a new Ubuntu VM from ISO using Packer's proxmox-iso builder (which creates
+        the VM itself) and runs the full build-agent provisioning against it in the same
+        Packer run — no template clone or separate "provision over SSH" step.
 
         .PARAMETER vmSettings
-        Settings for the VM to create.  This should be a hashtable with the following keys:
+        Settings for the VM to create.  This should be a hashtable/PSObject with the following keys:
             - Name: The name of the VM
             - Description: A description of the VM
             - Cores: The number of CPU cores to allocate
             - Memory: The amount of memory in MB to allocate
-            - DiskSizeGB: The size of the disk in GB
-            - ClusterNodeStorage: The storage location for the VM
+            - DiskSizeGb: The size of the disk in GB
+            - ClusterNodeStorage: The default storage location for the VM
             - ClusterNode: The Proxmox node where the VM will be created
-            - BaseVmId: The ID of the base PX VM template to copy from
             - MinVmId: The minimum VM ID to use for this VM
             - MaxVmId: The maximum VM ID to use for this VM
-
-            @{
-                Name               = "ubuntuHost"
-                Description        = null
-                Cores              = 2
-                Memory             = 2048
-                DiskSizeGB         = 50
-                ClusterNodeStorage = "vmthin"
-                ClusterNode        = ""
-                BaseVmId           = 0
-                MinVmId            = 200
-                MaxVmId            = 299
-            }
+            - HostStoragePools: Optional map of node name -> explicit storage pool list
 
         .PARAMETER TemplateFile
-        The location of the Packer template file (*.json or *.hcl)
+        The location of the Packer template file (*.pkr.hcl) with a proxmox-iso source
 
         .PARAMETER SecretVariableFile
-        The location of the .pkvars file for this run
+        The location of the .pkrvars file for this run. Must define "username" and "password"
+        for the account autoinstall will create and Packer will SSH in as.
 
         .PARAMETER ExtraVariableFile
         An optional file with extra variables to pass to Packer.  This should be a .pkvars file.
-
-        .PARAMETER ExtraPackerArguments
-        An optional string with extra arguments to pass to Packer.  This should be a string with the arguments you want to pass.
 
         .PARAMETER useUnifi
         If true, the machine will be provisioned using the Unifi module to request VM Network information.
@@ -186,8 +172,6 @@ function Copy-PXUbuntuTemplateAndProvision {
         $SecretVariableFile,
         [string]
         $ExtraVariableFile = "",
-        [string]
-        $ExtraPackerArguments = "",
         [bool]
         $useUnifi = $true,
         [ValidateSet("cleanup", "abort", "ask", "run-cleanup-provisioner")]
@@ -203,14 +187,32 @@ function Copy-PXUbuntuTemplateAndProvision {
         Write-Error "A VM with the name $($vmSettings.Name) already exists.  Please choose a different name.";
         return @{
             success = $false
-        }  
+        }
     }
 
-    if ($null -eq $vmSettings.Description) {
-        $vmDescription = "Px VM $($vmSettings.Name)"
+    ## Grab the ssh username/password Packer will autoinstall and connect with
+    $vars = @{}
+    if (($null -ne $SecretVariableFile) -and (Test-Path $SecretVariableFile)) {
+        $variableLines = Get-Content $SecretVariableFile
+
+        foreach ($varLine in $variableLines) {
+            if ($varLine -match "(?<var>[^=]*)=(?<value>.*)") {
+                $vars[$matches.var.Trim().ToLower()] = $matches.value.Trim().Trim("`"")
+            }
+        }
     }
     else {
-        $vmDescription = $vmSettings.Description
+        Write-Error "Variable file is required";
+        return @{
+            success = $false
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($vars["username"]) -or [string]::IsNullOrWhiteSpace($vars["password"])) {
+        Write-Error "SecretVariableFile must define both 'username' and 'password'";
+        return @{
+            success = $false
+        }
     }
 
     if ($useUnifi) {
@@ -240,6 +242,7 @@ function Copy-PXUbuntuTemplateAndProvision {
         $networkInfo = Get-UnifiNetworkInfo -networkName $unifiNetwork
         if ($null -eq $networkInfo) {
             Write-Error "Could not get Unifi Network Info for network $unifiNetwork.  Stopping";
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
             return @{
                 success = $false
             }
@@ -252,7 +255,6 @@ function Copy-PXUbuntuTemplateAndProvision {
         else {
             Write-Host "Using default VLAN 0"
         }
-
     }
     else {
         Write-Host "Using default VLAN 0"
@@ -285,81 +287,54 @@ function Copy-PXUbuntuTemplateAndProvision {
         $selectedStorage = $vmSettings.ClusterNodeStorage
     }
 
-    $success = Copy-PxVmTemplate -pxNode $vmSettings.ClusterNode -vmId $vmSettings.BaseVmId -name $vmSettings.Name -vmDescription $vmDescription -newIdMin $vmSettings.MinVmId -newIdMax $vmSettings.MaxVmId -macAddress $macAddress.MacAddress -cpuCores $vmSettings.cores -memory $vmSettings.memory -vmStorage $selectedStorage -startVm $false -vlanId $vlan
-
-    $newVm = Get-PxVmByName $vmSettings.Name
-    if (-not $success -or $null -eq $newVm) {
-        Write-Error "Could not copy PX VM Template";
-        if ($useUnifi) {
-            if ($null -ne $macAddress) {
-                Remove-UnifiClient -macAddress $macAddress.MacAddress
-            }
-        }
-        return @{
-            success = $false
-        }  
-    }
-    
-    if ($newVm.maxdisk -eq 0) {
-        Write-Error "The PX VM Template did not have a disk.  Cannot continue.";
-        if ($useUnifi) {
-            if ($null -ne $macAddress) {
-                Remove-UnifiClient -macAddress $macAddress.MacAddress
-            }
-        }
-        return @{
-            success = $false
-        }  
-    }
-
-    Write-Debug "New Vm $($newVm | ConvertTo-Json -Depth 5)";
-
-    # Check SCSI disk size and resize if needed
-    $currentDisk = $newVm.maxdisk / 1GB
-
-    if ($currentDisk -lt $vmSettings.DiskSizeGB) {
-        $resizeResult = Resize-PxVmDisk -vmId $newVm.vmid -pxNode $newVm.node -diskSizeGB $vmSettings.DiskSizeGB
-        if (-not $resizeResult) {
-            Write-Error "Could not resize disk";
+    # Reserve a VM ID in the configured range (Packer's proxmox-iso builder creates the VM
+    # itself, so there is no template to clone and no id to inherit).
+    $ticket = Invoke-ProxmoxLogin
+    $newVmId = [int]$vmSettings.MinVmId
+    $idCheck = Get-PveClusterNextid -PveTicket $ticket -VmId $newVmId
+    while (-not $idCheck.IsSuccessStatusCode) {
+        $newVmId++
+        if ($newVmId -gt [int]$vmSettings.MaxVmId) {
+            Write-Error "No available VM IDs in the range $($vmSettings.MinVmId) to $($vmSettings.MaxVmId).";
             if ($useUnifi) {
-                if ($null -ne $macAddress) {
-                    Remove-UnifiClient -macAddress $macAddress.MacAddress
-                }
+                Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
             return @{
                 success = $false
-            }  
-        }
-    }
-
-    Start-PxVm $newVm.name
-
-    $qemuAgentStarted = Wait-QemuAgent -vmId $newVm.vmid -pxNode $newVm.node
-
-    if (-not $qemuAgentStarted) {
-        Write-Error "QEMU Agent did not start.  Cannot continue.";
-        if ($useUnifi) {
-            if ($null -ne $macAddress) {
-                Remove-UnifiClient -macAddress $macAddress.MacAddress
             }
         }
-        return @{
-            success = $false
-        }  
+        $idCheck = Get-PveClusterNextid -PveTicket $ticket -VmId $newVmId
     }
 
-    $ipaddress = Get-PxVmIpAddress -vmId $newVm.vmid -pxNode $newVm.node -macAddress $macAddress.MacAddress
+    $proxmoxSettings = Get-ProxmoxSettings
+    $pxCredParts = $proxmoxSettings.apiToken -split "=", 2
+    $pxUser = $pxCredParts[0]
+    $pxToken = if ($pxCredParts.Count -gt 1) { $pxCredParts[1] } else { "" }
+    $pxClusterAddress = ($proxmoxSettings.hostsAndPorts -split ",")[0] -replace ":\d+$", ""
 
-    Write-Host "New VM $($newVm.name) started with IP address $ipaddress"
+    # Build the per-VM autoinstall http folder. There's no later clone-time cloud-init pass
+    # to set hostname/credentials, so bake them into user-data for this build.
+    $cryptedPass = (Write-Output "$($vars["password"])" | openssl passwd -6 -salt "FFFDFSDFSDF" -stdin)
+    $httpBuildFolder = "packerhttp"
+    if (Test-Path $httpBuildFolder) {
+        Remove-Item -Force -Recurse $httpBuildFolder
+    }
+    New-Item -ItemType Directory -Path $httpBuildFolder | Out-Null
+    Copy-Item -Recurse "$(Split-Path $TemplateFile)\http\*" $httpBuildFolder
 
-    Write-Host "Waiting 5 minutes before starting Packer Build to ensure Proxmox is ready..."
-    Start-Sleep -Seconds (60 * 5)
+    $userDataContent = Get-Content "$httpBuildFolder\user-data"
+    $userDataContent = $userDataContent -replace "{{username}}", "$($vars["username"])"
+    $userDataContent = $userDataContent -replace "{{crypted_password}}", "$cryptedPass"
+    $userDataContent = $userDataContent -replace "{{hostname}}", "$($vmSettings.Name)"
+    $userDataContent | Set-Content "$httpBuildFolder\user-data"
 
-    $sshHostArgument = "-var `"ssh_host=$ipaddress`""
+    $diskSizeArg = "$($vmSettings.DiskSizeGb)G"
 
-    # Execute the Packer build
-    $global:LASTEXITCODE = 0
-    $onError = "-on-error=$packerErrorAction"
+    $nodeArgs = "-var `"vm_id=$newVmId`" -var `"vm_name=$($vmSettings.Name)`" -var `"mac_address=$($macAddress.MacAddress)`" " +
+                "-var `"px_node=$($vmSettings.ClusterNode)`" -var `"storage_pool=$selectedStorage`" -var `"cpus=$($vmSettings.Cores)`" " +
+                "-var `"memory=$($vmSettings.Memory)`" -var `"disk_size=$diskSizeArg`" -var `"vlan_tag=$vlan`" " +
+                "-var `"px_user=$pxUser`" -var `"px_token=$pxToken`" -var `"px_cluster_address=$pxClusterAddress`" " +
+                "-var `"http=$httpBuildFolder`""
 
     if ([string]::IsNullOrWhiteSpace($ExtraVariableFile)) {
         $extraVarFileArgument = ""
@@ -368,30 +343,43 @@ function Copy-PXUbuntuTemplateAndProvision {
         $extraVarFileArgument = "-var-file `"$ExtraVariableFile`""
     }
 
+    Write-Host "Building $($vmSettings.Name)"
+    $onError = "-on-error=$packerErrorAction"
+
+    $global:LASTEXITCODE = 0
     Invoke-Expression "packer init `"$TemplateFile`"" | Out-Host
-    Invoke-Expression "packer build $onError -var-file `"$SecretVariableFile`" $extraVarFileArgument $ExtraPackerArguments $sshHostArgument `"$TemplateFile`"" | Out-Host
+    Invoke-Expression "packer build $onError -var-file `"$SecretVariableFile`" $extraVarFileArgument $nodeArgs `"$TemplateFile`"" | Out-Host
 
     $success = ($global:LASTEXITCODE -eq 0);
 
+    $newVm = Get-PxVmByName $vmSettings.Name
+
     if (-not $success) {
         Write-Error "Packer build failed with exit code $($global:LASTEXITCODE).";
-        Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
-
+        if ($null -ne $newVm) {
+            Remove-PxVmById -vmId $newVm.vmid -pxNode $newVm.node
+        }
         if ($useUnifi) {
-            if ($null -ne $macAddress) {
-                Remove-UnifiClient -macAddress $macAddress.MacAddress
-            }
+            Remove-UnifiClient -macAddress $macAddress.MacAddress
         }
         return @{
             success = $false
-        }  
+        }
+    }
+
+    if ($null -eq $newVm) {
+        Write-Error "Packer reported success but the VM $($vmSettings.Name) could not be found.";
+        return @{
+            success = $false
+        }
     }
 
     Invoke-PxVmHardwareCleanup -vmId $newVm.vmid -pxNode $newVm.node -vmName $newVm.name
 
     return @{
         success     = $success
-        machineName = "$machineName"
+        machineName = "$($vmSettings.Name)"
+        macAddress  = "$($macAddress.MacAddress)"
     }
 }
 

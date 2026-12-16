@@ -13,8 +13,6 @@ autoinstall:
           match:
             name: "en*"
           dhcp4: yes
-          nameservers:
-            addresses: [192.168.1.1, 8.8.8.8]
   apt:
     preserve_sources_list: false
     primary:

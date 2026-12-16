@@ -9,18 +9,24 @@ autoinstall:
     network:
       version: 2
       ethernets:
-        eth0:
+        all-en:
+          match:
+            name: "en*"
           dhcp4: yes
-          dhcp-identifier: mac
+  apt:
+    preserve_sources_list: false
+    primary:
+      - arches: [default]
+        uri: "http://archive.ubuntu.com/ubuntu"
+    security:
+      - arches: [default]
+        uri: "http://security.ubuntu.com/ubuntu"
   ssh:
     install-server: true
-  packages:
-    - linux-cloud-tools-virtual
-    - apt-transport-https
-    - ca-certificates
-    - curl
-  early-commands:
-    - apt update
   late-commands:
+    - cp /etc/resolv.conf /target/etc/resolv.conf
+    - curtin in-target -- apt-get update
+    - curtin in-target -- apt-get install -y qemu-guest-agent linux-cloud-tools-virtual apt-transport-https ca-certificates curl
+    - curtin in-target -- systemctl enable qemu-guest-agent
     - echo '{{username}} ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/{{username}}
 

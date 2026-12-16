@@ -1,2 +1,4 @@
 node-name: nodeName
 ingress-controller: none
+disable:
+- rke2-gateway-api-crd

@@ -1,17 +1,17 @@
 <#
         .SYNOPSIS
-        Create a New Azure DevOps Build Agent (Ubuntu)
+        Create a New Azure DevOps Build Agent (Ubuntu 26.04)
 
         .DESCRIPTION
-        Create an Ubuntu Azure DevOps build agent.  This script utilizes provisioning from the GitHub Actions
-        Runner Images repository (https://github.com/actions/runner-images).  Make sure you initialize the submodules
-        in this repository before running this script.
+        Create an Ubuntu 26.04 Azure DevOps build agent. This script utilizes provisioning from the
+        GitHub Actions Runner Images repository (https://github.com/actions/runner-images). Make sure
+        you initialize the submodules in this repository before running this script.
 
-        .PARAMETER type
-        The type of Agent.  Current supported types are ubuntu-2404 and ubuntu-2604
+        The agent VM is built directly from ISO in a single Packer run (no template clone) via
+        New-PXBuildAgentFromIso.
 
         .PARAMETER settingsFile
-        The VM settings file to use.  Defaults to the settings file associated with -type.
+        The VM settings file to use. Defaults to msBuildAgentVmSettings-2604.json.
 
         .PARAMETER packerErrorAction
         The ErrorAction to use for the Packer Command.  Valid values are "cleanup", "abort", "ask", and "run-cleanup-provisioner".
@@ -21,30 +21,20 @@
         If true, the machine will be provisioned using the Unifi module to request VM Network information.
 
         .EXAMPLE
-        PS> .\Create-NewPxBuildAgent.ps1 -type ubuntu-2604
+        PS> .\Create-NewPxBuildAgent.ps1
     #>
 
 param (
-    [ValidateSet("ubuntu-2404", "ubuntu-2604")]
-    [string] $type = "ubuntu-2404",
-    [string] $settingsFile,
+    [string] $settingsFile = "msBuildAgentVmSettings-2604.json",
     [ValidateSet("cleanup", "abort", "ask", "run-cleanup-provisioner")]
     $packerErrorAction = "cleanup",
     [bool] $useUnifi = $true,
-    [string] $secretVariableFile = ".\templates\buildagents\secrets.pkrvars.hcl",
+    [string] $secretVariableFile = ".\templates\buildagents\secrets-2604.pkrvars.hcl",
     [string] $extraVariableFile = ".\templates\buildagents\buildagent.pkrvars.hcl"
 )
 
-$agentTypes = @{
-    "ubuntu-2404" = @{ Template = "null.pkr.hcl"; Settings = "msBuildAgentVmSettings.json" }
-    "ubuntu-2604" = @{ Template = "null-2604.pkr.hcl"; Settings = "msBuildAgentVmSettings-2604.json" }
-}
+$templateFile = Join-Path -Path $PSScriptRoot -ChildPath ".\templates\buildagents\buildagent-2604.pkr.hcl"
 
-if (-not $settingsFile) {
-    $settingsFile = $agentTypes[$type].Settings
-}
-
-$templateFile = Join-Path -Path $PSScriptRoot -ChildPath ".\templates\buildagents\$($agentTypes[$type].Template)"
 if (-not (Test-Path $settingsFile)) {
     Write-Error "Settings file not found: $settingsFile"
     return
@@ -78,5 +68,4 @@ $vmSettings.Description = "$($vmSettings.Description) $agentDate"
 Write-Host "Creating new agent: $($vmSettings.Name)"
 
 ## Create and Provision agent
-Copy-PXUbuntuTemplateAndProvision $vmSettings $templateFile "$secretVariableFile" -ExtraVariableFile "$extraVariableFile" -packerErrorAction "$packerErrorAction" -unifiNetwork "Lab"
-
+New-PXBuildAgentFromIso $vmSettings $templateFile "$secretVariableFile" -ExtraVariableFile "$extraVariableFile" -packerErrorAction "$packerErrorAction" -useUnifi $useUnifi -unifiNetwork "Lab"

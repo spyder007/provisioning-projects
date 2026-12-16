@@ -3,6 +3,7 @@ packerhttp/
 **/*.pkrvars
 **/authorized_keys
 **/secrets.pkrvars.hcl
+**/secrets-*.pkrvars.hcl
 packerlog.txt
 .vscode/*
 **/rke2-servers/*

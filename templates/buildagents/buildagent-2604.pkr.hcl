@@ -1,22 +1,110 @@
 packer {
-  required_plugins {}
+  required_plugins {
+    proxmox = {
+      version = ">= 1.2.4"
+      source  = "github.com/hashicorp/proxmox"
+    }
+  }
 }
 
+# --- VM creation (see templates/proxmox/rke-node/rke-node.pkr.hcl) ---
 
-variable "ssh_host" {
+variable "cpus" {
   type    = string
-  default = "localhost"
+  default = "4"
 }
 
-variable "ssh_username" {
+variable "memory" {
+  type    = string
+  default = "8192"
+}
+
+variable "disk_size" {
+  type    = string
+  default = "120G"
+}
+
+variable "http" {
+  type    = string
+  default = "http"
+}
+
+variable "iso_checksum" {
+  type    = string
+  default = "sha256:cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927"
+}
+
+variable "iso_file" {
+  type    = string
+  default = "local:iso/ubuntu-26.04.1-live-server-amd64.iso"
+}
+
+variable "mac_address" {
+  type    = string
+  default = ""
+}
+
+variable "password" {
   type    = string
   default = "ubuntu"
 }
 
-variable "ssh_password" {
+variable "px_node" {
+  type    = string
+  default = "pmxdell"
+}
+
+variable "px_cluster_address" {
+  type    = string
+  default = "pxhp.gerega.net"
+}
+
+variable "storage_pool" {
+  type    = string
+  default = "local-lvm"
+}
+
+variable "switch" {
+  type    = string
+  default = "vmbr0"
+}
+
+variable "username" {
   type    = string
   default = "ubuntu"
 }
+
+variable "vm_name" {
+  type    = string
+  default = "buildagent-2604"
+}
+
+variable "px_user" {
+  type    = string
+  default = ""
+}
+
+variable "px_token" {
+  type      = string
+  default   = ""
+  sensitive = true
+}
+
+variable "runner_ip_address" {
+  type    = string
+  default = env("RUNNER_IP_ADDRESS")
+}
+
+variable "vlan_tag" {
+  type    = number
+  default = 50
+}
+
+variable "vm_id" {
+  type    = string
+}
+
+# --- Build-agent provisioning (see templates/buildagents/null-2604.pkr.hcl) ---
 
 variable "files_dirs" {
   type    = list(string)
@@ -27,7 +115,6 @@ variable "helper_script_folder" {
   type    = string
   default = "/imagegeneration/helpers"
 }
-
 
 variable "image_folder" {
   type    = string
@@ -65,10 +152,11 @@ variable "ms_agent_pool" {
 }
 
 variable "ms_agent_pat" {
-  type    = string
-  default = ""
+  type      = string
+  default   = ""
   sensitive = true
 }
+
 variable "ms_agent_url" {
   type    = string
   default = "https://vstsagentpackage.azureedge.net/agent/3.234.0"
@@ -90,24 +178,67 @@ variable "run_validation_diskspace" {
 }
 
 variable "dockerhub_login" {
-  type = string
+  type    = string
   default = ""
 }
 
 variable "dockerhub_password" {
-  type = string
+  type    = string
   default = ""
 }
 
-source "null" "server" {
-  ssh_host = "${var.ssh_host}"
-  ssh_username = "${var.ssh_username}"
-  ssh_password = "${var.ssh_password}"
-  communicator = "ssh"
+source "proxmox-iso" "buildagent" {
+  boot_command        = [ "<esc><wait>",
+                          "c",
+                          "linux /casper/vmlinuz quiet autoinstall ip=dhcp multipath=off ds=nocloud-net\\;s=http://${var.runner_ip_address}:{{ .HTTPPort }}/", "<enter><wait3s>",
+                          "initrd /casper/initrd", "<enter><wait3s>","boot", "<enter>"]
+  boot_wait           = "10s"
+  disks {
+    disk_size         = "${var.disk_size}"
+    storage_pool      = "${var.storage_pool}"
+    type              = "scsi"
+  }
+
+  machine                  = "q35"
+  scsi_controller          = "virtio-scsi-single"
+  http_directory           = "${var.http}"
+  insecure_skip_tls_verify = true
+  qemu_agent               = true
+  task_timeout             = "5m"
+
+  boot_iso {
+    iso_checksum        = "${var.iso_checksum}"
+    iso_file            = "${var.iso_file}"
+    iso_storage_pool    = "local"
+  }
+
+  network_adapters {
+    bridge = "${var.switch}"
+    model  = "virtio"
+    vlan_tag = var.vlan_tag
+    mac_address = var.mac_address == "" ? null : var.mac_address
+  }
+
+  node                 = "${var.px_node}"
+  proxmox_url          = "https://${var.px_cluster_address}:8006/api2/json"
+  ssh_password         = "${var.password}"
+  ssh_timeout          = "1h"
+  ssh_username         = "${var.username}"
+  template_name        = "${var.vm_name}"
+  username             = "${var.px_user}"
+  token                = "${var.px_token}"
+
+  skip_convert_to_template = true
+
+  cpu_type            = "host"
+  cores               = "${var.cpus}"
+  memory              = "${var.memory}"
+  vm_name             = "${var.vm_name}"
+  vm_id               = "${var.vm_id}"
 }
 
 build {
-  sources = ["source.null.server"]
+  sources = ["source.proxmox-iso.buildagent"]
 
   provisioner "shell" {
     inline = ["cloud-init status --wait"]
@@ -117,7 +248,7 @@ build {
     execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     remote_folder   = "/var/tmp"
     inline          = [
-      "growpart /dev/sda 3",
+      "growpart /dev/sda 3 || true",
       "pvresize /dev/sda3",
       "lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv",
       "resize2fs /dev/ubuntu-vg/ubuntu-lv",
@@ -150,6 +281,15 @@ build {
     script          = "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-apt-mock.sh"
   }
 
+  # configure-apt-sources.sh only rewrites the Azure mirror URL into the mirror list;
+  # the autoinstall pins archive.ubuntu.com, so point it back at the Azure URL first.
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    inline          = [
+      "sed -i 's|http://archive\\.ubuntu\\.com/ubuntu/\\?$|http://azure.archive.ubuntu.com/ubuntu/|' /etc/apt/sources.list.d/ubuntu.sources"
+    ]
+  }
+
   provisioner "shell" {
     environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}","DEBIAN_FRONTEND=noninteractive"]
     execute_command  = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
@@ -158,7 +298,7 @@ build {
                         "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-apt-sources.sh",
                         "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-apt.sh"]
   }
-  
+
   provisioner "shell" {
     execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     script          = "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/configure-limits.sh"
@@ -220,14 +360,11 @@ build {
     scripts          = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/install-powershell.sh"]
   }
 
-
-
   provisioner "shell" {
     environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "INSTALLER_SCRIPT_FOLDER=${var.installer_script_folder}"]
     execute_command  = "sudo sh -c '{{ .Vars }} pwsh -f {{ .Path }}'"
     scripts          = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/Install-PowerShellModules.ps1", "${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/Install-PowerShellAzModules.ps1"]
   }
-
 
   provisioner "shell" {
   environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "INSTALLER_SCRIPT_FOLDER=${var.installer_script_folder}", "DEBIAN_FRONTEND=noninteractive"]
@@ -334,7 +471,6 @@ build {
     scripts             = ["${path.root}/lib/virtual-environments/images/ubuntu/scripts/build/cleanup.sh"]
     start_retry_timeout = "10m"
   }
-
 
   provisioner "shell" {
     environment_vars = ["IMAGE_VERSION=${var.image_version}", "INSTALLER_SCRIPT_FOLDER=${var.installer_script_folder}"]
